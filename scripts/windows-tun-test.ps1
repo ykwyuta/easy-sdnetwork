@@ -82,7 +82,7 @@ try {
     $code = curl.exe -s -o NUL -w "%{http_code}" --max-time 20 http://web.esdn/
     Write-Host "HTTP $code"
     if ($code -ne "200") { Fail "HTTP over the overlay failed ($code)" }
-    $code6 = curl.exe -g -s -o NUL -w "%{http_code}" --max-time 20 "http://[$web6]/"
+    $code6 = curl.exe -6 -g -sS -o NUL -w "%{http_code}" --max-time 20 "http://[$web6]/"
     if ($code6 -ne "200") { Fail "IPv6 HTTP over the overlay failed ($code6)" }
 
     & $Esdn status

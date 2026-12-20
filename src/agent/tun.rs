@@ -483,6 +483,21 @@ mod platform {
             .get_adapter_index()
             .map_err(|e| anyhow!("{e}"))
             .context("アダプタ番号")?;
+        // wintun::Adapter::set_mtu configures the IPv4 interface only.
+        if let Err(e) = run(
+            "netsh",
+            &[
+                "interface",
+                "ipv6",
+                "set",
+                "interface",
+                &format!("interface={index}"),
+                &format!("mtu={}", crate::wire::OVERLAY_MTU),
+                "store=active",
+            ],
+        ) {
+            warn!("IPv6 MTU の設定に失敗: {e}");
+        }
         let ifname = adapter.get_name().unwrap_or_else(|_| name.to_string());
         info!("Wintun アダプタ {ifname} (index {index}) を作成しました");
 
@@ -492,7 +507,7 @@ mod platform {
                 match rs.receive_blocking() {
                     Ok(p) => {
                         let b = p.bytes();
-                        if b.first().is_some_and(|v| v >> 4 == 4)
+                        if matches!(b.first().map(|v| v >> 4), Some(4 | 6))
                             && to_engine.blocking_send(b.to_vec()).is_err()
                         {
                             return;
