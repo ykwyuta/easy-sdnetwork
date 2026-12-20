@@ -5,6 +5,7 @@
 //! directly from the host, so a browser can use the proxy for everything.
 
 use super::netstack::{self, Netstack};
+use crate::private_endpoint::is_service_ip;
 use crate::proto::NetMap;
 use anyhow::{Result, bail};
 use std::net::{Ipv4Addr, SocketAddr};
@@ -30,16 +31,13 @@ pub fn lookup(nm: &NetMap, host: &str) -> Option<Ipv4Addr> {
 
 /// Is `ip` reachable through the overlay?
 pub fn in_overlay(nm: &NetMap, ip: Ipv4Addr) -> bool {
-    ip == nm.me.ip
-        || nm
-            .peers
-            .iter()
-            .any(|p| p.allowed_ips().iter().any(|c| c.contains(ip)))
+    ip == nm.me.ip || nm.peers.iter().any(|p| p.allows_ip(ip))
 }
 
 enum Target {
     Overlay(Ipv4Addr),
     Host(String),
+    Unavailable,
 }
 
 fn decide(nm: &Option<Arc<NetMap>>, host: &str, port: u16) -> Target {
@@ -48,6 +46,14 @@ fn decide(nm: &Option<Arc<NetMap>>, host: &str, port: u16) -> Target {
         && in_overlay(nm, ip)
     {
         return Target::Overlay(ip);
+    }
+    if host
+        .trim()
+        .trim_end_matches('.')
+        .parse()
+        .is_ok_and(is_service_ip)
+    {
+        return Target::Unavailable;
     }
     Target::Host(if host.contains(':') {
         format!("[{host}]:{port}")
@@ -72,6 +78,10 @@ where
 {
     let target = decide(&nm.borrow(), host, port);
     match target {
+        Target::Unavailable => {
+            on_ready(local, false).await;
+            bail!("{host}:{port} のプライベートエンドポイントへの経路がありません");
+        }
         Target::Overlay(ip) => match stack.connect(ip, port).await {
             Ok(conn) => {
                 if let Some(local) = on_ready(local, true).await {

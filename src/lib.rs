@@ -25,6 +25,7 @@ pub mod agent;
 pub mod control;
 pub mod keys;
 pub mod policy;
+mod private_endpoint;
 pub mod proto;
 pub mod replay;
 pub mod secure;

@@ -19,7 +19,26 @@ fn tmp(name: &str) -> PathBuf {
 }
 
 async fn start_control(policy: Option<&str>) -> (Arc<ControlServer>, SocketAddr, Key) {
-    let mut cfg = ControlConfig::new("127.0.0.1:0".parse().unwrap(), tmp("control"));
+    // Windows can give an ephemeral TCP port that is excluded for UDP.
+    let mut sockets = None;
+    for _ in 0..32 {
+        let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        match TcpListener::bind(udp.local_addr().unwrap()).await {
+            Ok(tcp) => {
+                sockets = Some((tcp, udp));
+                break;
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::AddrInUse
+                ) => {}
+            Err(e) => panic!("control TCP bind: {e}"),
+        }
+    }
+    let (tcp, udp) = sockets.expect("control requires a port available for TCP and UDP");
+    let addr = tcp.local_addr().unwrap();
+    let mut cfg = ControlConfig::new(addr, tmp("control"));
     cfg.admin = "127.0.0.1:0".parse().unwrap();
     if let Some(p) = policy {
         let path = tmp("policy");
@@ -27,8 +46,7 @@ async fn start_control(policy: Option<&str>) -> (Arc<ControlServer>, SocketAddr,
         cfg.policy_path = Some(path);
     }
     let srv = ControlServer::open(cfg).unwrap();
-    let (tcp, udp, admin) = srv.bind().await.unwrap();
-    let addr = tcp.local_addr().unwrap();
+    let admin = TcpListener::bind("127.0.0.1:0").await.unwrap();
     tokio::spawn(srv.clone().serve(tcp, udp, admin));
     let key = srv.public_key();
     (srv, addr, key)
@@ -134,6 +152,136 @@ async fn dns_query(server: SocketAddr, name: &str, qtype: u16) -> DnsMessage {
         .unwrap()
         .unwrap();
     DnsMessage::decode(&b[..n]).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn private_endpoint_requires_approval_and_relays_only_the_configured_port() {
+    let (srv, addr, key) = start_control(Some(
+        r#"{
+        "acls": [{ "action": "accept", "src": ["client"], "proto": "tcp",
+                   "dst": ["100.127.255.10:*"] }]
+    }"#,
+    ))
+    .await;
+    let ak = auth_key(&srv, &[]);
+    let backend = echo_server().await;
+    let ip = "100.127.255.10";
+    let route = format!("{ip}/32").parse().unwrap();
+    let covering_route = "100.127.255.0/24".parse().unwrap();
+    let mut provider_cfg = agent_cfg(addr, key, "provider", &ak);
+    provider_cfg.advertise_routes = vec![covering_route];
+    provider_cfg.private_endpoints = vec![format!("{ip}:18080={backend}").parse().unwrap()];
+    let provider = agent::start(provider_cfg).await.unwrap();
+    let client = agent::start(agent_cfg(addr, key, "client", &ak))
+        .await
+        .unwrap();
+    wait_peers(&provider, 1).await;
+    wait_peers(&client, 1).await;
+    assert!(
+        provider
+            .status()
+            .await
+            .unwrap()
+            .pending_routes
+            .contains(&route)
+    );
+
+    let approve = |routes| {
+        srv.admin(AdminReq::ApproveRoutes {
+            node: "provider".into(),
+            routes,
+        })
+        .unwrap()
+    };
+    let wait_routes = |routes| {
+        let client = &client;
+        async move {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if client
+                        .status()
+                        .await
+                        .unwrap()
+                        .peers
+                        .iter()
+                        .any(|p| p.name == "provider" && p.routes == routes)
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                }
+            })
+            .await
+            .unwrap();
+        }
+    };
+
+    let proxy = client.socks5.unwrap();
+    approve(vec![covering_route]);
+    wait_routes(vec![covering_route]).await;
+    assert!(socks_connect(proxy, ip, 18080).await.is_err());
+
+    approve(vec![covering_route, route]);
+    wait_routes(vec![covering_route, route]).await;
+    echo_roundtrip(proxy, ip, 18080, 25_000).await;
+    assert!(socks_connect(proxy, ip, backend.port()).await.is_err());
+
+    let guest = agent::start(agent_cfg(addr, key, "guest", &ak))
+        .await
+        .unwrap();
+    wait_peers(&guest, 2).await;
+    // The ACL drops the SYN without opening a backend connection.
+    assert!(
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            socks_connect(guest.socks5.unwrap(), ip, 18080)
+        )
+        .await
+        .is_err()
+    );
+
+    approve(vec![covering_route]);
+    wait_routes(vec![covering_route]).await;
+    assert!(socks_connect(proxy, ip, 18080).await.is_err());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn private_endpoint_can_share_the_provider_node_ip() {
+    let (srv, addr, key) = start_control(None).await;
+    let ak = auth_key(&srv, &[]);
+    let backend = echo_server().await;
+    let mut provider_cfg = agent_cfg(addr, key, "provider", &ak);
+    provider_cfg.serve = vec![(18081, backend.to_string())];
+    provider_cfg.private_endpoints = vec![format!(":18080={backend}").parse().unwrap()];
+
+    let mut conflicting_cfg = provider_cfg.clone();
+    conflicting_cfg.serve.push((18080, backend.to_string()));
+    assert!(
+        matches!(agent::start(conflicting_cfg).await, Err(e) if e.to_string().contains("18080"))
+    );
+
+    let provider = agent::start(provider_cfg).await.unwrap();
+    let mut client_cfg = agent_cfg(addr, key, "client", &ak);
+    client_cfg.forwards = vec![("127.0.0.1:0".parse().unwrap(), "provider".into(), 18080)];
+    let client = agent::start(client_cfg).await.unwrap();
+    wait_peers(&client, 1).await;
+
+    let status = provider.status().await.unwrap();
+    assert!(status.pending_routes.is_empty());
+    let ip = status.ip.unwrap().to_string();
+    let proxy = client.socks5.unwrap();
+    echo_roundtrip(proxy, &ip, 18080, 25_000).await;
+    echo_roundtrip(proxy, "provider", 18081, 1024).await;
+    assert!(socks_connect(proxy, &ip, 18082).await.is_err());
+
+    let mut forward = TcpStream::connect(client.forwards[0]).await.unwrap();
+    forward.write_all(b"existing IP").await.unwrap();
+    let mut reply = [0; 11];
+    tokio::time::timeout(Duration::from_secs(5), forward.read_exact(&mut reply))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&reply, b"existing IP");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

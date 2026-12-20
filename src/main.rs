@@ -2,7 +2,7 @@
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
-use esdn::agent::{self, AgentConfig, Mode};
+use esdn::agent::{self, AgentConfig, Mode, PrivateEndpoint};
 use esdn::control::{self, ControlConfig, ControlServer};
 use esdn::keys::{Key, KeyPair};
 use esdn::proto::{AdminReq, LocalReq, Status};
@@ -152,6 +152,9 @@ struct UpArgs {
     /// このノードのポートを公開する (ユーザ空間モード): 80 / 80=8080 / 80=192.168.1.5:80
     #[arg(long)]
     serve: Vec<String>,
+    /// ノード IP または専用 IP で TCP サービスを公開 (例: :443=192.168.1.10:8443)
+    #[arg(long, conflicts_with = "tun")]
+    private_endpoint: Vec<PrivateEndpoint>,
     /// ローカルポートをピアへ転送: 8080=pc2:80 / 127.0.0.1:2222=pc2:22
     #[arg(long)]
     forward: Vec<String>,
@@ -475,6 +478,7 @@ async fn up(a: UpArgs) -> Result<()> {
         .iter()
         .map(|s| esdn::agent::socks::parse_serve(s))
         .collect::<Result<_>>()?;
+    cfg.private_endpoints = a.private_endpoint.clone();
     cfg.forwards = a
         .forward
         .iter()

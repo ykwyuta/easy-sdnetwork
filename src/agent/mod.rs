@@ -8,13 +8,15 @@ pub mod socks;
 pub mod tun;
 
 use crate::keys::{Key, KeyPair};
+use crate::private_endpoint::is_service_ip;
 use crate::proto::{LocalReq, Status};
 use anyhow::{Context, Result, bail};
 use engine::{Cmd, CtlOut, Engine, EngineIo, PingResult};
 use netsim_core::Ipv4Cidr;
 use serde_json::json;
 use std::collections::HashMap;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -32,6 +34,55 @@ pub enum Mode {
 }
 
 #[derive(Clone, Debug)]
+pub struct PrivateEndpoint {
+    listen: EndpointListen,
+    target: SocketAddr,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum EndpointListen {
+    Node(u16),
+    Dedicated(SocketAddrV4),
+}
+
+impl FromStr for PrivateEndpoint {
+    type Err = anyhow::Error;
+
+    fn from_str(value: &str) -> Result<Self> {
+        let (listen, target) = value
+            .split_once('=')
+            .context("形式: :ポート=実IP:ポート または 専用IPv4:ポート=実IP:ポート")?;
+        let listen = if let Some(port) = listen.strip_prefix(':') {
+            let port: u16 = port.parse().context("仮想ポートが不正です")?;
+            if port == 0 {
+                bail!("仮想ポートには 1〜65535 を指定してください");
+            }
+            EndpointListen::Node(port)
+        } else {
+            let listen: SocketAddrV4 =
+                listen.parse().context("仮想 IPv4 またはポートが不正です")?;
+            if !is_service_ip(*listen.ip()) || listen.port() == 0 {
+                bail!(
+                    "専用 IPv4 には 100.127.255.1〜100.127.255.254 とポート 1〜65535 を指定してください"
+                );
+            }
+            EndpointListen::Dedicated(listen)
+        };
+        let target: SocketAddr = target
+            .parse()
+            .context("実宛先の IP またはポートが不正です")?;
+        if target.port() == 0
+            || target.ip().is_unspecified()
+            || target.ip().is_multicast()
+            || target.ip() == IpAddr::V4(Ipv4Addr::BROADCAST)
+        {
+            bail!("実宛先にはユニキャスト IP とポート 1〜65535 を指定してください");
+        }
+        Ok(Self { listen, target })
+    }
+}
+
+#[derive(Clone, Debug)]
 pub struct AgentConfig {
     pub control: String,
     pub control_key: Key,
@@ -45,6 +96,7 @@ pub struct AgentConfig {
     pub dns: Option<SocketAddr>,
     pub dns_upstream: Option<SocketAddr>,
     pub serve: Vec<(u16, String)>,
+    pub private_endpoints: Vec<PrivateEndpoint>,
     pub forwards: Vec<(SocketAddr, String, u16)>,
     pub advertise_routes: Vec<Ipv4Cidr>,
     pub local_api: Option<SocketAddr>,
@@ -71,6 +123,7 @@ impl AgentConfig {
             dns: Some(SocketAddr::from(([127, 0, 0, 1], 53535))),
             dns_upstream: None,
             serve: vec![],
+            private_endpoints: vec![],
             forwards: vec![],
             advertise_routes: vec![],
             local_api: Some(SocketAddr::from(([127, 0, 0, 1], 41112))),
@@ -162,6 +215,33 @@ async fn ping(cmd: &mpsc::Sender<Cmd>, target: &str) -> Result<PingResult, Strin
 }
 
 pub async fn start(cfg: AgentConfig) -> Result<Agent> {
+    if !cfg.private_endpoints.is_empty() && cfg.mode != Mode::Userspace {
+        bail!("プライベートエンドポイントの提供にはユーザ空間モードが必要です");
+    }
+    let mut private_endpoints = HashMap::new();
+    let mut serve: HashMap<_, _> = cfg.serve.iter().cloned().collect();
+    let mut routes = cfg.advertise_routes.clone();
+    for endpoint in &cfg.private_endpoints {
+        let listen = match endpoint.listen {
+            EndpointListen::Node(port) => {
+                if serve.insert(port, endpoint.target.to_string()).is_some() {
+                    bail!(
+                        "ノード IP の TCP ポート {port} が --serve または --private-endpoint で重複しています"
+                    );
+                }
+                continue;
+            }
+            EndpointListen::Dedicated(listen) => listen,
+        };
+        if private_endpoints.insert(listen, endpoint.target).is_some() {
+            bail!("プライベートエンドポイント {} が重複しています", listen);
+        }
+        let route = Ipv4Cidr::new(*listen.ip(), 32);
+        if !routes.contains(&route) {
+            routes.push(route);
+        }
+    }
+
     let bind = SocketAddr::new(
         cfg.bind_ip.unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED)),
         cfg.udp_port,
@@ -219,8 +299,9 @@ pub async fn start(cfg: AgentConfig) -> Result<Agent> {
         Mode::Userspace => {
             let stack = netstack::start(
                 netstack::StackConfig {
-                    serve: cfg.serve.iter().cloned().collect::<HashMap<_, _>>(),
+                    serve,
                     subnet_routes: cfg.advertise_routes.clone(),
+                    private_endpoints,
                 },
                 nm_rx.clone(),
                 dev_in_rx,
@@ -308,7 +389,7 @@ pub async fn start(cfg: AgentConfig) -> Result<Agent> {
         kp: cfg.key.clone(),
         auth_key: cfg.auth_key.clone(),
         hostname: cfg.hostname.clone(),
-        routes: cfg.advertise_routes.clone(),
+        routes,
     };
     tasks.push(tokio::spawn(control_client::run(
         ccfg,
