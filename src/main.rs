@@ -47,6 +47,9 @@ enum Cmd {
         /// オーバーレイのアドレス範囲
         #[arg(long, default_value = "100.64.0.0/10")]
         prefix: Ipv4Cidr,
+        /// ノード鍵の有効時間 (0 は無期限)
+        #[arg(long, default_value_t = 2160)]
+        node_key_hours: u64,
     },
     /// 起動中のコーディネーションサーバを管理する
     Admin {
@@ -111,6 +114,12 @@ enum AdminCmd {
     Delete { node: String },
     /// サブネット経路を承認する (空にすると取り消し)
     Approve { node: String, routes: Vec<Ipv4Cidr> },
+    /// 出口ノードの広告を承認する
+    ApproveExit {
+        node: String,
+        #[arg(long)]
+        revoke: bool,
+    },
     /// ノードのタグを設定する
     Tag { node: String, tags: Vec<String> },
     /// ノード名 (MagicDNS 名) を変更する
@@ -128,6 +137,9 @@ struct UpArgs {
     /// 認証キー (初回のみ必要)
     #[arg(long)]
     auth_key: Option<String>,
+    /// 新しいノード鍵で再登録する (新しい参加用キーが必要)
+    #[arg(long, requires = "auth_key")]
+    new_key: bool,
     /// ノード名 (既定: ホスト名)
     #[arg(long)]
     hostname: Option<String>,
@@ -152,21 +164,39 @@ struct UpArgs {
     /// このノードのポートを公開する (ユーザ空間モード): 80 / 80=8080 / 80=192.168.1.5:80
     #[arg(long)]
     serve: Vec<String>,
+    /// オーバーレイの UDP ポートを実サービスへ中継する (例: 5353=192.168.1.10:53)
+    #[arg(long, conflicts_with = "tun")]
+    serve_udp: Vec<String>,
     /// ノード IP または専用 IP で TCP サービスを公開 (例: :443=192.168.1.10:8443)
     #[arg(long, conflicts_with = "tun")]
     private_endpoint: Vec<PrivateEndpoint>,
     /// ローカルポートをピアへ転送: 8080=pc2:80 / 127.0.0.1:2222=pc2:22
     #[arg(long)]
     forward: Vec<String>,
+    /// ローカル UDP ポートをピアへ転送 (例: 5353=pc2:53)
+    #[arg(long, conflicts_with = "tun")]
+    forward_udp: Vec<String>,
     /// このノード経由で到達できるサブネット (カンマ区切り)
     #[arg(long, value_delimiter = ',')]
     advertise_routes: Vec<Ipv4Cidr>,
+    /// SOCKS5 / ポート転送向けの出口ノードを提供する
+    #[arg(long, conflicts_with_all = ["exit_node", "tun"])]
+    advertise_exit_node: bool,
+    /// オーバーレイ外の通信に使う承認済みの出口ノードを選択する
+    #[arg(long, conflicts_with = "tun")]
+    exit_node: Option<String>,
     /// ローカル API (esdn status / ping が使う)
     #[arg(long, default_value = "127.0.0.1:41112")]
     local_api: SocketAddr,
     /// 直接通信を使わず常にリレーを使う
     #[arg(long)]
     relay_only: bool,
+    /// UPnP IGD 対応ルータで直接通信の UDP ポートを開く
+    #[arg(long, conflicts_with = "relay_only")]
+    upnp: bool,
+    /// NAT-PMP 対応ルータ (IPv4) で直接通信の UDP ポートを開く
+    #[arg(long, conflicts_with = "relay_only")]
+    nat_pmp: Option<std::net::Ipv4Addr>,
     /// TUN モードで MagicDNS を OS の名前解決に登録しない
     #[arg(long)]
     no_os_dns: bool,
@@ -246,6 +276,7 @@ async fn run(cmd: Cmd) -> Result<()> {
             policy,
             domain,
             prefix,
+            node_key_hours,
         } => {
             let mut cfg = ControlConfig::new(listen, state);
             if let Some(a) = admin {
@@ -254,6 +285,7 @@ async fn run(cmd: Cmd) -> Result<()> {
             cfg.policy_path = policy;
             cfg.domain = domain;
             cfg.prefix = prefix.net();
+            cfg.node_key_hours = node_key_hours;
             let admin = cfg.admin;
             let srv = ControlServer::open(cfg)?;
             println!("サーバ鍵: {}", srv.public_key());
@@ -342,6 +374,10 @@ async fn admin_cmd(admin: SocketAddr, cmd: AdminCmd) -> Result<()> {
         AdminCmd::Approve { node, routes } => AdminReq::ApproveRoutes {
             node: node.clone(),
             routes: routes.clone(),
+        },
+        AdminCmd::ApproveExit { node, revoke } => AdminReq::ApproveExit {
+            node: node.clone(),
+            enabled: !revoke,
         },
         AdminCmd::Tag { node, tags } => AdminReq::SetTags {
             node: node.clone(),
@@ -440,6 +476,9 @@ async fn up(a: UpArgs) -> Result<()> {
             control_key: None,
         },
     };
+    if a.new_key {
+        st.key = KeyPair::generate();
+    }
     if let Some(c) = &a.control {
         st.control = Some(c.clone());
     }
@@ -461,6 +500,7 @@ async fn up(a: UpArgs) -> Result<()> {
         &a.hostname.clone().unwrap_or_else(hostname),
     );
     cfg.auth_key = a.auth_key.clone();
+    cfg.require_registration = a.new_key;
     cfg.udp_port = a.port;
     cfg.mode = match &a.tun {
         Some(n) => Mode::Tun(n.clone()),
@@ -478,6 +518,11 @@ async fn up(a: UpArgs) -> Result<()> {
         .iter()
         .map(|s| esdn::agent::socks::parse_serve(s))
         .collect::<Result<_>>()?;
+    cfg.serve_udp = a
+        .serve_udp
+        .iter()
+        .map(|s| esdn::agent::socks::parse_serve(s))
+        .collect::<Result<_>>()?;
     cfg.private_endpoints = a.private_endpoint.clone();
     cfg.forwards = a
         .forward
@@ -485,8 +530,17 @@ async fn up(a: UpArgs) -> Result<()> {
         .map(|s| esdn::agent::socks::parse_forward(s))
         .collect::<Result<_>>()?;
     cfg.advertise_routes = a.advertise_routes.iter().map(|r| r.net()).collect();
+    cfg.forwards_udp = a
+        .forward_udp
+        .iter()
+        .map(|s| esdn::agent::socks::parse_forward(s))
+        .collect::<Result<_>>()?;
+    cfg.advertise_exit = a.advertise_exit_node;
+    cfg.exit_node = a.exit_node.clone();
     cfg.local_api = Some(a.local_api);
     cfg.no_direct = a.relay_only;
+    cfg.upnp = a.upnp;
+    cfg.nat_pmp = a.nat_pmp;
     cfg.extra_endpoints = a.endpoint.clone();
     cfg.os_dns = !a.no_os_dns;
 
@@ -510,6 +564,9 @@ async fn up(a: UpArgs) -> Result<()> {
     if let Some(sx) = agent.socks5 {
         println!("SOCKS5 プロキシ: {sx}  (例: curl --socks5-hostname {sx} http://<ピア名>/)");
     }
+    if let Some(ip6) = s.ip6 {
+        println!("オーバーレイ IPv6: {ip6}");
+    }
     if let Some(d) = agent.dns {
         println!(
             "MagicDNS: {d}  (例: nslookup -port={} <ピア名> {})",
@@ -524,6 +581,9 @@ async fn up(a: UpArgs) -> Result<()> {
     ) {
         println!("転送: {f} → {h}:{p}");
     }
+    for f in &agent.forwards_udp {
+        println!("UDP 転送: {f}");
+    }
     tokio::select! {
         _ = agent.wait() => {
             let s = agent.status().await.ok();
@@ -533,6 +593,7 @@ async fn up(a: UpArgs) -> Result<()> {
         }
         _ = tokio::signal::ctrl_c() => println!("停止します"),
     }
+    agent.release_port_mapping().await;
     Ok(())
 }
 
@@ -560,6 +621,15 @@ fn print_status(st: &Status) {
     );
     if let Some(m) = &st.message {
         println!("  ! {m}");
+    }
+    if let Some(ip6) = st.ip6 {
+        println!("  IPv6: {ip6}");
+    }
+    if let Some(expires) = st.key_expires {
+        println!("  ノード鍵の期限 (Unix 秒): {expires}");
+    }
+    if let Some(node) = &st.exit_node {
+        println!("  出口ノード: {node}");
     }
     if !st.pending_routes.is_empty() {
         println!(

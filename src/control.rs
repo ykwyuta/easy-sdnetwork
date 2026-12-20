@@ -11,6 +11,7 @@
 //!   learn their public (NAT-mapped) address.
 //! * An admin API (JSON lines and a small web page) listens on localhost.
 
+use crate::ipv6;
 use crate::keys::{Key, KeyPair};
 use crate::policy::{NodeFacts, Policy};
 use crate::private_endpoint::is_service_ip;
@@ -40,6 +41,8 @@ pub struct ControlConfig {
     pub policy_path: Option<PathBuf>,
     pub domain: String,
     pub prefix: Ipv4Cidr,
+    /// Lifetime of node identities. Zero keeps new keys valid indefinitely.
+    pub node_key_hours: u64,
 }
 
 impl ControlConfig {
@@ -51,6 +54,7 @@ impl ControlConfig {
             policy_path: None,
             domain: "esdn".into(),
             prefix: Ipv4Cidr::new(Ipv4Addr::new(100, 64, 0, 0), 10),
+            node_key_hours: 90 * 24,
         }
     }
 }
@@ -67,6 +71,8 @@ pub struct NodeRec {
     pub os: String,
     pub created: u64,
     #[serde(default)]
+    pub key_expires: Option<u64>,
+    #[serde(default)]
     pub last_seen: u64,
     #[serde(default)]
     pub advertised_routes: Vec<Ipv4Cidr>,
@@ -75,6 +81,21 @@ pub struct NodeRec {
     pub approved_routes: Vec<Ipv4Cidr>,
     #[serde(default)]
     pub endpoints: Vec<SocketAddr>,
+    #[serde(default)]
+    pub ipv6: bool,
+    #[serde(default)]
+    pub advertise_exit: bool,
+    #[serde(default)]
+    pub approved_exit: bool,
+}
+
+impl NodeRec {
+    fn expired(&self, now: u64) -> bool {
+        self.key_expires.is_some_and(|expires| expires <= now)
+    }
+    fn exit(&self) -> bool {
+        self.advertise_exit && self.approved_exit && !self.expired(now_secs())
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -150,7 +171,7 @@ pub fn sanitize_name(h: &str) -> String {
 impl ControlServer {
     /// Load (or create) the state file.
     pub fn open(cfg: ControlConfig) -> Result<Arc<ControlServer>> {
-        let st = if cfg.state_path.exists() {
+        let mut st: PersistState = if cfg.state_path.exists() {
             let t = std::fs::read_to_string(&cfg.state_path).context("状態ファイルを読めません")?;
             serde_json::from_str(&t).context("状態ファイルが壊れています")?
         } else {
@@ -165,6 +186,19 @@ impl ControlServer {
             save_state(&cfg.state_path, &st)?;
             st
         };
+        if cfg.node_key_hours != 0 {
+            let expires = now_secs().saturating_add(cfg.node_key_hours.saturating_mul(3600));
+            let mut migrated = false;
+            for node in &mut st.nodes {
+                if node.key_expires.is_none() {
+                    node.key_expires = Some(expires);
+                    migrated = true;
+                }
+            }
+            if migrated {
+                save_state(&cfg.state_path, &st)?;
+            }
+        }
         let (policy, policy_text) = match &cfg.policy_path {
             Some(p) if p.exists() => {
                 let t = std::fs::read_to_string(p)?;
@@ -201,13 +235,10 @@ impl ControlServer {
     }
 
     pub async fn bind(&self) -> Result<(TcpListener, UdpSocket, TcpListener)> {
-        let tcp = TcpListener::bind(self.cfg.listen)
-            .await
+        let tcp = crate::underlay::tcp(self.cfg.listen)
             .with_context(|| format!("{} を待受できません", self.cfg.listen))?;
         let la = tcp.local_addr()?;
-        let udp = UdpSocket::bind(la)
-            .await
-            .with_context(|| format!("UDP {la} を待受できません"))?;
+        let udp = crate::underlay::udp(la).with_context(|| format!("UDP {la} を待受できません"))?;
         let admin = TcpListener::bind(self.cfg.admin)
             .await
             .with_context(|| format!("管理ポート {} を待受できません", self.cfg.admin))?;
@@ -269,6 +300,7 @@ impl ControlServer {
                     }
                 }
             }
+            self.disconnect_expired();
             let mut g = self.inner.lock().unwrap();
             if g.dirty {
                 g.dirty = false;
@@ -285,6 +317,32 @@ impl ControlServer {
             .as_ref()
             .and_then(|p| std::fs::metadata(p).ok())
             .and_then(|m| m.modified().ok())
+    }
+
+    fn disconnect_expired(&self) {
+        let mut g = self.inner.lock().unwrap();
+        let now = now_secs();
+        let expired: Vec<_> =
+            g.st.nodes
+                .iter()
+                .filter(|n| n.expired(now) && g.conns.contains_key(&n.key))
+                .map(|n| n.key)
+                .collect();
+        let stale_maps = g.conns.values().any(|conn| {
+            conn.last_map
+                .as_ref()
+                .is_some_and(|map| map.peers.iter().any(|p| p.expired(now)))
+        });
+        if expired.is_empty() && !stale_maps {
+            return;
+        }
+        for key in expired {
+            if let Some(connection) = g.conns.remove(&key) {
+                let _ = connection.ctl.send(proto::json_frame(&ServerMsg::Removed));
+            }
+        }
+        drop(g);
+        self.broadcast();
     }
 
     fn save_now(&self, g: &mut Inner) {
@@ -409,6 +467,8 @@ impl ControlServer {
             os,
             advertise_routes,
             endpoints,
+            ipv6,
+            advertise_exit,
             ..
         } = m
         else {
@@ -417,10 +477,17 @@ impl ControlServer {
         let mut g = self.inner.lock().unwrap();
         let now = now_secs();
         if let Some(n) = g.st.nodes.iter_mut().find(|n| n.key == *key) {
+            if n.expired(now) {
+                bail!(
+                    "ノード鍵が期限切れです。新しい認証キーで esdn up --new-key を実行してください"
+                );
+            }
             n.os = os;
             n.hostname = hostname;
             n.advertised_routes = advertise_routes;
             n.endpoints = endpoints;
+            n.ipv6 = ipv6;
+            n.advertise_exit = advertise_exit;
             n.last_seen = now;
             g.dirty = true;
             return Ok(());
@@ -451,16 +518,24 @@ impl ControlServer {
             tags,
             os,
             created: now,
+            key_expires: (self.cfg.node_key_hours != 0)
+                .then(|| now.saturating_add(self.cfg.node_key_hours.saturating_mul(3600))),
             last_seen: now,
             advertised_routes: advertise_routes,
             approved_routes: vec![],
             endpoints,
+            ipv6,
+            advertise_exit,
+            approved_exit: false,
         });
         self.save_now(&mut g);
         Ok(())
     }
 
     fn effective_routes(policy: &Policy, n: &NodeRec) -> Vec<Ipv4Cidr> {
+        if n.expired(now_secs()) {
+            return Vec::new();
+        }
         let facts = NodeFacts {
             name: n.name.clone(),
             ip: n.ip,
@@ -520,11 +595,17 @@ impl ControlServer {
             g.st.nodes
                 .iter()
                 .zip(&routes)
-                .map(|(n, r)| NodeFacts {
-                    name: n.name.clone(),
-                    ip: n.ip,
-                    tags: n.tags.clone(),
-                    routes: r.clone(),
+                .map(|(n, r)| {
+                    let mut routes = r.clone();
+                    if n.exit() {
+                        routes.push(Ipv4Cidr::new(Ipv4Addr::UNSPECIFIED, 0));
+                    }
+                    NodeFacts {
+                        name: n.name.clone(),
+                        ip: n.ip,
+                        tags: n.tags.clone(),
+                        routes,
+                    }
                 })
                 .collect();
         let infos: Vec<PeerInfo> =
@@ -536,6 +617,8 @@ impl ControlServer {
                     name: n.name.clone(),
                     fqdn: format!("{}.{}", n.name, self.cfg.domain),
                     ip: n.ip,
+                    ip6: n.ipv6.then(|| ipv6::node_address(n.ip)),
+                    exit: n.exit(),
                     endpoints: n.endpoints.clone(),
                     routes: r.clone(),
                     tags: n.tags.clone(),
@@ -546,11 +629,12 @@ impl ControlServer {
                     } else {
                         n.last_seen
                     },
+                    key_expires: n.key_expires,
                 })
                 .collect();
         let mut out = Vec::new();
         for (i, n) in g.st.nodes.iter().enumerate() {
-            if !g.conns.contains_key(&n.key) {
+            if n.expired(now_secs()) || !g.conns.contains_key(&n.key) {
                 continue;
             }
             let mut me = infos[i].clone();
@@ -558,7 +642,7 @@ impl ControlServer {
             let peers = infos
                 .iter()
                 .enumerate()
-                .filter(|(j, _)| *j != i)
+                .filter(|(j, p)| *j != i && !p.expired(now_secs()))
                 .map(|(_, p)| {
                     let mut p = p.clone();
                     // last_seen of online peers would change every push
@@ -576,6 +660,7 @@ impl ControlServer {
                     domain: self.cfg.domain.clone(),
                     prefix: self.cfg.prefix,
                     packet_filter: g.policy.compile_for(&facts[i], &facts),
+                    packet_filter6: g.policy.compile_for6(&facts[i], &facts, n.exit()),
                     pending_routes: n
                         .advertised_routes
                         .iter()
@@ -638,6 +723,9 @@ impl ControlServer {
                             "name": n.name, "ip": n.ip.to_string(), "key": n.key.to_string(), "hostname": n.hostname,
                             "os": n.os, "tags": n.tags, "online": g.conns.contains_key(&n.key),
                             "last_seen": n.last_seen, "created": n.created,
+                            "key_expires": n.key_expires, "key_expired": n.expired(now_secs()),
+                            "ip6": n.ipv6.then(|| ipv6::node_address(n.ip)),
+                            "advertise_exit": n.advertise_exit, "exit": n.exit(),
                             "endpoints": n.endpoints.iter().map(|e| e.to_string()).collect::<Vec<_>>(),
                             "advertised_routes": n.advertised_routes.iter().map(|r| r.to_string()).collect::<Vec<_>>(),
                             "routes": routes.iter().map(|r| r.to_string()).collect::<Vec<_>>(),
@@ -693,6 +781,16 @@ impl ControlServer {
                 let n = Self::find_node(&mut g, &node)?;
                 n.approved_routes = routes.iter().map(|r| r.net()).collect();
                 let v = json!({"node": n.name, "approved_routes": n.approved_routes.iter().map(|r| r.to_string()).collect::<Vec<_>>()});
+                self.save_now(&mut g);
+                v
+            }
+            AdminReq::ApproveExit { node, enabled } => {
+                let n = Self::find_node(&mut g, &node)?;
+                if enabled && !n.advertise_exit {
+                    bail!("このノードは出口ノードを広告していません");
+                }
+                n.approved_exit = enabled;
+                let v = json!({"node": n.name, "exit": n.exit()});
                 self.save_now(&mut g);
                 v
             }
@@ -835,5 +933,60 @@ mod tests {
         assert_eq!(sanitize_name("--"), "node");
         let p = Ipv4Cidr::new(Ipv4Addr::new(100, 64, 0, 0), 10);
         assert_eq!(alloc_ip(&p, &[]), Some(Ipv4Addr::new(100, 64, 0, 1)));
+    }
+
+    #[test]
+    fn an_expired_key_cannot_log_in_or_advertise_routes() {
+        let path =
+            std::env::temp_dir().join(format!("esdn-expiry-{:x}.json", rand::random::<u64>()));
+        let cfg = ControlConfig::new("127.0.0.1:0".parse().unwrap(), path.clone());
+        let server = ControlServer::open(cfg.clone()).unwrap();
+        let grant = server
+            .admin(AdminReq::CreateAuthKey {
+                reusable: true,
+                tags: vec![],
+                expiry_hours: Some(1),
+            })
+            .unwrap();
+        let login = || ClientMsg::Login {
+            auth_key: Some(grant["auth_key"].as_str().unwrap().to_owned()),
+            hostname: "client".into(),
+            os: "test".into(),
+            version: "test".into(),
+            advertise_routes: vec!["192.168.0.0/24".parse().unwrap()],
+            endpoints: vec![],
+            ipv6: true,
+            advertise_exit: true,
+        };
+        let key = KeyPair::generate().public;
+        server.login(&key, login()).unwrap();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let (relay, _relay_rx) = mpsc::channel(1);
+        {
+            let mut inner = server.inner.lock().unwrap();
+            assert!(inner.st.nodes[0].key_expires.unwrap() > now_secs());
+            inner.st.nodes[0].key_expires = Some(now_secs());
+            inner.st.nodes[0].approved_exit = true;
+            inner.st.nodes[0].approved_routes = vec!["192.168.0.0/24".parse().unwrap()];
+            inner.conns.insert(
+                key,
+                Conn {
+                    id: 1,
+                    ctl: tx,
+                    relay,
+                    last_map: None,
+                },
+            );
+            server.save_now(&mut inner);
+        }
+        server.disconnect_expired();
+        assert!(server.inner.lock().unwrap().conns.is_empty());
+        let reloaded = ControlServer::open(cfg).unwrap();
+        assert!(reloaded.login(&key, login()).is_err());
+        let inner = reloaded.inner.lock().unwrap();
+        assert!(ControlServer::published_routes(&inner)[0].is_empty());
+        assert!(!inner.st.nodes[0].exit());
+        drop(inner);
+        std::fs::remove_file(path).unwrap();
     }
 }

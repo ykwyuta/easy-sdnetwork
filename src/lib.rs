@@ -23,6 +23,7 @@
 
 pub mod agent;
 pub mod control;
+pub mod ipv6;
 pub mod keys;
 pub mod policy;
 mod private_endpoint;
@@ -30,5 +31,6 @@ pub mod proto;
 pub mod replay;
 pub mod secure;
 pub mod stun;
+mod underlay;
 pub mod web;
 pub mod wire;

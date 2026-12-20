@@ -6,7 +6,7 @@ use esdn::control::{ControlConfig, ControlServer};
 use esdn::keys::{Key, KeyPair};
 use esdn::proto::AdminReq;
 use netsim_core::dns::{self, DnsMessage, RData};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -19,10 +19,17 @@ fn tmp(name: &str) -> PathBuf {
 }
 
 async fn start_control(policy: Option<&str>) -> (Arc<ControlServer>, SocketAddr, Key) {
+    start_control_on("127.0.0.1:0", policy).await
+}
+
+async fn start_control_on(
+    bind: &str,
+    policy: Option<&str>,
+) -> (Arc<ControlServer>, SocketAddr, Key) {
     // Windows can give an ephemeral TCP port that is excluded for UDP.
     let mut sockets = None;
     for _ in 0..32 {
-        let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let udp = UdpSocket::bind(bind).await.unwrap();
         match TcpListener::bind(udp.local_addr().unwrap()).await {
             Ok(tcp) => {
                 sockets = Some((tcp, udp));
@@ -75,7 +82,11 @@ fn agent_cfg(addr: SocketAddr, key: Key, name: &str, auth: &str) -> AgentConfig 
 }
 
 async fn echo_server() -> SocketAddr {
-    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    echo_server_on("127.0.0.1:0".parse().unwrap()).await
+}
+
+async fn echo_server_on(bind: SocketAddr) -> SocketAddr {
+    let l = TcpListener::bind(bind).await.unwrap();
     let a = l.local_addr().unwrap();
     tokio::spawn(async move {
         loop {
@@ -87,6 +98,22 @@ async fn echo_server() -> SocketAddr {
         }
     });
     a
+}
+
+async fn udp_echo() -> SocketAddr {
+    udp_echo_on("127.0.0.1:0".parse().unwrap()).await
+}
+
+async fn udp_echo_on(bind: SocketAddr) -> SocketAddr {
+    let socket = UdpSocket::bind(bind).await.unwrap();
+    let addr = socket.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut buf = [0; 1300];
+        while let Ok((n, peer)) = socket.recv_from(&mut buf).await {
+            socket.send_to(&buf[..n], peer).await.unwrap();
+        }
+    });
+    addr
 }
 
 async fn wait_peers(a: &Agent, n: usize) {
@@ -152,6 +179,173 @@ async fn dns_query(server: SocketAddr, name: &str, qtype: u16) -> DnsMessage {
         .unwrap()
         .unwrap();
     DnsMessage::decode(&b[..n]).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ipv6_overlay_and_udp_over_an_ipv6_underlay() {
+    let (srv, addr, key) = start_control_on(
+        "[::1]:0",
+        Some(
+            r#"{
+        "acls": [{"src":["client"],"dst":["server:18080,18053"]}]
+    }"#,
+        ),
+    )
+    .await;
+    let ak = auth_key(&srv, &[]);
+    let (tcp, udp) = tokio::join!(echo_server(), udp_echo());
+    let mut server_cfg = agent_cfg(addr, key, "server", &ak);
+    server_cfg.bind_ip = Some(Ipv6Addr::LOCALHOST.into());
+    server_cfg.serve = vec![(18080, tcp.to_string())];
+    server_cfg.serve_udp = vec![(18053, udp.to_string())];
+    let server = agent::start(server_cfg).await.unwrap();
+    let v6 = server.status().await.unwrap().ip6.unwrap();
+
+    let mut client_cfg = agent_cfg(addr, key, "client", &ak);
+    client_cfg.bind_ip = Some(Ipv6Addr::LOCALHOST.into());
+    client_cfg.forwards_udp = vec![("127.0.0.1:0".parse().unwrap(), v6.to_string(), 18053)];
+    let client = agent::start(client_cfg).await.unwrap();
+    wait_peers(&client, 1).await;
+    let answer = dns_query(client.dns.unwrap(), "server.esdn", dns::TYPE_AAAA).await;
+    assert_eq!(answer.answers[0].data, RData::Aaaa(v6));
+    echo_roundtrip(client.socks5.unwrap(), &v6.to_string(), 18080, 26000).await;
+
+    let host_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    host_udp
+        .send_to(b"UDP over IPv6", client.forwards_udp[0])
+        .await
+        .unwrap();
+    let mut buf = [0; 128];
+    let (n, _) = tokio::time::timeout(Duration::from_secs(8), host_udp.recv_from(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&buf[..n], b"UDP over IPv6");
+
+    let mut control = TcpStream::connect(client.socks5.unwrap()).await.unwrap();
+    control.write_all(&[5, 1, 0]).await.unwrap();
+    let mut greeting = [0; 2];
+    control.read_exact(&mut greeting).await.unwrap();
+    assert_eq!(greeting, [5, 0]);
+    control
+        .write_all(&[5, 3, 0, 1, 0, 0, 0, 0, 0, 0])
+        .await
+        .unwrap();
+    let mut reply = [0; 10];
+    control.read_exact(&mut reply).await.unwrap();
+    assert_eq!(reply[..4], [5, 0, 0, 1]);
+    let relay = SocketAddr::new(
+        Ipv4Addr::new(reply[4], reply[5], reply[6], reply[7]).into(),
+        u16::from_be_bytes([reply[8], reply[9]]),
+    );
+    let mut datagram = vec![0, 0, 0, 4];
+    datagram.extend(v6.octets());
+    datagram.extend(18053u16.to_be_bytes());
+    datagram.extend(b"SOCKS5 UDP");
+    host_udp.send_to(&datagram, relay).await.unwrap();
+    let (n, from) = tokio::time::timeout(Duration::from_secs(8), host_udp.recv_from(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(from, relay);
+    assert_eq!(&buf[..n], datagram);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let path = client.ping("server").await.unwrap().via;
+        if path.starts_with("direct [::1]:") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "{path}");
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn exit_node_relays_only_when_selected_and_approved() {
+    let (srv, addr, key) = start_control(None).await;
+    let ak = auth_key(&srv, &[]);
+    let mut server_cfg = agent_cfg(addr, key, "gateway", &ak);
+    server_cfg.advertise_exit = true;
+    let server = agent::start(server_cfg).await.unwrap();
+    // Find a non-loopback address without transmitting traffic.
+    let probe = UdpSocket::bind("0.0.0.0:0").await.unwrap();
+    let backends = if probe.connect("192.0.2.1:9").await.is_ok() {
+        let bind = SocketAddr::new(probe.local_addr().unwrap().ip(), 0);
+        Some(tokio::join!(echo_server_on(bind), udp_echo_on(bind)))
+    } else {
+        None
+    };
+    let mut client_cfg = agent_cfg(addr, key, "client", &ak);
+    client_cfg.exit_node = Some("gateway".into());
+    if let Some((_, udp)) = backends {
+        client_cfg.forwards_udp = vec![(
+            "127.0.0.1:0".parse().unwrap(),
+            udp.ip().to_string(),
+            udp.port(),
+        )];
+    }
+    let client = agent::start(client_cfg).await.unwrap();
+    wait_peers(&client, 1).await;
+    assert_eq!(client.status().await.unwrap().exit_node, None);
+    let req = |enabled| AdminReq::ApproveExit {
+        node: "gateway".into(),
+        enabled,
+    };
+    let proxy = client.socks5.unwrap();
+    if let Some((tcp, _)) = backends {
+        assert!(
+            socks_connect(proxy, &tcp.ip().to_string(), tcp.port())
+                .await
+                .is_err()
+        );
+    }
+    srv.admin(req(true)).unwrap();
+    let status = |expected| {
+        let client = &client;
+        async move {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while client.status().await.unwrap().exit_node.as_deref() != expected {
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                }
+            })
+            .await
+            .unwrap();
+        }
+    };
+    status(Some("gateway")).await;
+    if let Some((backend, _)) = backends {
+        let ip = backend.ip();
+        echo_roundtrip(proxy, &ip.to_string(), backend.port(), 256).await;
+        let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        udp.send_to(b"UDP exit", client.forwards_udp[0])
+            .await
+            .unwrap();
+        let mut answer = [0; 64];
+        let (n, _) = tokio::time::timeout(Duration::from_secs(8), udp.recv_from(&mut answer))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&answer[..n], b"UDP exit");
+        assert!(
+            server
+                .status()
+                .await
+                .unwrap()
+                .peers
+                .iter()
+                .any(|p| p.rx_bytes > 0)
+        );
+        srv.admin(req(false)).unwrap();
+        status(None).await;
+        assert!(
+            socks_connect(proxy, &ip.to_string(), backend.port())
+                .await
+                .is_err()
+        );
+    } else {
+        srv.admin(req(false)).unwrap();
+        status(None).await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

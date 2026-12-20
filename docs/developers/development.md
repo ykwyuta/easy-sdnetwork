@@ -29,7 +29,7 @@ cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 ```
 
-[`tests/mesh.rs`](../../tests/mesh.rs) はループバック上で制御サーバ、複数のエージェント、OS の TCP エコーサーバなどを起動します。SOCKS5、MagicDNS、直接通信とリレー、サブネット経路、ACL、専用 IP の承認・取消し、既存 IP 上の SOCKS5 とローカル転送を確認します。プロトコルや ACL のコンパイル、DNS 応答などの単体テストは各モジュールにあります。
+[`tests/mesh.rs`](../../tests/mesh.rs) は制御サーバ、複数のエージェント、OS の TCP・UDP エコーサーバを起動します。SOCKS5、MagicDNS、IPv4 / IPv6 の直接通信とリレー、サブネット経路、ACL、エンドポイントと出口ノードの承認・取消しを確認します。ノード鍵の失効と NAT-PMP の応答処理は、それぞれのモジュールの単体テストにあります。
 
 ## OS と NAT の検証
 

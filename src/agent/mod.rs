@@ -4,8 +4,10 @@ pub mod control_client;
 pub mod engine;
 pub mod magicdns;
 pub mod netstack;
+mod portmap;
 pub mod socks;
 pub mod tun;
+pub(crate) mod udp;
 
 use crate::keys::{Key, KeyPair};
 use crate::private_endpoint::is_service_ip;
@@ -87,6 +89,7 @@ pub struct AgentConfig {
     pub control: String,
     pub control_key: Key,
     pub auth_key: Option<String>,
+    pub require_registration: bool,
     pub hostname: String,
     pub key: KeyPair,
     pub udp_port: u16,
@@ -96,9 +99,15 @@ pub struct AgentConfig {
     pub dns: Option<SocketAddr>,
     pub dns_upstream: Option<SocketAddr>,
     pub serve: Vec<(u16, String)>,
+    pub serve_udp: Vec<(u16, String)>,
     pub private_endpoints: Vec<PrivateEndpoint>,
     pub forwards: Vec<(SocketAddr, String, u16)>,
+    pub forwards_udp: Vec<(SocketAddr, String, u16)>,
     pub advertise_routes: Vec<Ipv4Cidr>,
+    pub advertise_exit: bool,
+    pub exit_node: Option<String>,
+    pub upnp: bool,
+    pub nat_pmp: Option<Ipv4Addr>,
     pub local_api: Option<SocketAddr>,
     /// Never use direct paths (always relay). For testing / strict networks.
     pub no_direct: bool,
@@ -114,6 +123,7 @@ impl AgentConfig {
             control: control.into(),
             control_key,
             auth_key: None,
+            require_registration: false,
             hostname: hostname.into(),
             key,
             udp_port: 41641,
@@ -123,9 +133,15 @@ impl AgentConfig {
             dns: Some(SocketAddr::from(([127, 0, 0, 1], 53535))),
             dns_upstream: None,
             serve: vec![],
+            serve_udp: vec![],
             private_endpoints: vec![],
             forwards: vec![],
+            forwards_udp: vec![],
             advertise_routes: vec![],
+            advertise_exit: false,
+            exit_node: None,
+            upnp: false,
+            nat_pmp: None,
             local_api: Some(SocketAddr::from(([127, 0, 0, 1], 41112))),
             no_direct: false,
             extra_endpoints: vec![],
@@ -155,11 +171,13 @@ pub struct Agent {
     pub dns: Option<SocketAddr>,
     pub local_api: Option<SocketAddr>,
     pub forwards: Vec<SocketAddr>,
+    pub forwards_udp: Vec<SocketAddr>,
     pub stack: Option<netstack::Netstack>,
     cmd: mpsc::Sender<Cmd>,
     ctl_out: mpsc::Sender<CtlOut>,
     engine: JoinHandle<()>,
     tasks: Vec<JoinHandle<()>>,
+    portmap: Option<(watch::Sender<bool>, JoinHandle<()>)>,
 }
 
 impl Agent {
@@ -181,9 +199,19 @@ impl Agent {
     }
 
     pub fn shutdown(&self) {
+        if let Some((stop, _)) = &self.portmap {
+            let _ = stop.send(true);
+        }
         self.engine.abort();
         for t in &self.tasks {
             t.abort();
+        }
+    }
+
+    pub async fn release_port_mapping(&mut self) {
+        if let Some((stop, task)) = self.portmap.take() {
+            let _ = stop.send(true);
+            let _ = task.await;
         }
     }
 }
@@ -215,6 +243,23 @@ async fn ping(cmd: &mpsc::Sender<Cmd>, target: &str) -> Result<PingResult, Strin
 }
 
 pub async fn start(cfg: AgentConfig) -> Result<Agent> {
+    if (cfg.advertise_exit || cfg.exit_node.is_some()) && cfg.mode != Mode::Userspace {
+        bail!("出口ノードはユーザ空間モードの SOCKS5 / ポート転送で利用できます");
+    }
+    if cfg.advertise_exit && cfg.exit_node.is_some() {
+        bail!("出口ノードの提供と利用は同時に指定できません");
+    }
+    if cfg
+        .nat_pmp
+        .is_some_and(|ip| ip.is_unspecified() || ip.is_multicast() || ip.is_broadcast())
+    {
+        bail!("NAT-PMP にはルータのユニキャスト IPv4 を指定してください");
+    }
+    if (cfg.upnp || cfg.nat_pmp.is_some())
+        && (cfg.no_direct || cfg.bind_ip.is_some_and(|ip| ip.is_ipv6()))
+    {
+        bail!("ポートマッピングには IPv4 を使える直接通信が必要です");
+    }
     if !cfg.private_endpoints.is_empty() && cfg.mode != Mode::Userspace {
         bail!("プライベートエンドポイントの提供にはユーザ空間モードが必要です");
     }
@@ -243,24 +288,33 @@ pub async fn start(cfg: AgentConfig) -> Result<Agent> {
     }
 
     let bind = SocketAddr::new(
-        cfg.bind_ip.unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED)),
+        cfg.bind_ip
+            .unwrap_or(IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED)),
         cfg.udp_port,
     );
-    let udp = match UdpSocket::bind(bind).await {
+    let bind_udp = |port| {
+        crate::underlay::udp(SocketAddr::new(bind.ip(), port)).or_else(|err| {
+            if cfg.bind_ip.is_none() {
+                crate::underlay::udp(SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), port))
+            } else {
+                Err(err)
+            }
+        })
+    };
+    let udp = match bind_udp(cfg.udp_port) {
         Ok(u) => u,
         Err(e) if cfg.udp_port != 0 => {
             warn!("UDP {bind} を使えません ({e}) → 空きポートを使います");
-            UdpSocket::bind(SocketAddr::new(bind.ip(), 0)).await?
+            bind_udp(0)?
         }
         Err(e) => return Err(e.into()),
     };
     let udp = Arc::new(udp);
     let udp_addr = udp.local_addr()?;
-    let control_addr = tokio::net::lookup_host(&cfg.control)
+    let control_addrs: Vec<_> = tokio::net::lookup_host(&cfg.control)
         .await
         .with_context(|| format!("コントロールサーバ {} の名前解決に失敗", cfg.control))?
-        .find(|a| a.is_ipv4())
-        .or(None);
+        .collect();
 
     let shared = Arc::new(Shared {
         st: Mutex::new(Status {
@@ -269,6 +323,9 @@ pub async fn start(cfg: AgentConfig) -> Result<Agent> {
             name: String::new(),
             fqdn: String::new(),
             ip: None,
+            ip6: None,
+            exit_node: None,
+            key_expires: None,
             key: cfg.key.public,
             mode: match &cfg.mode {
                 Mode::Userspace => "userspace".into(),
@@ -294,14 +351,16 @@ pub async fn start(cfg: AgentConfig) -> Result<Agent> {
     let mut socks_addr = None;
     let mut dns_addr = None;
     let mut fwd_addrs = vec![];
+    let mut udp_fwd_addrs = vec![];
     let mut stack_handle = None;
     match &cfg.mode {
         Mode::Userspace => {
             let stack = netstack::start(
                 netstack::StackConfig {
                     serve,
-                    subnet_routes: cfg.advertise_routes.clone(),
+                    serve_udp: cfg.serve_udp.iter().cloned().collect(),
                     private_endpoints,
+                    exit_node: cfg.exit_node.clone(),
                 },
                 nm_rx.clone(),
                 dev_in_rx,
@@ -331,10 +390,23 @@ pub async fn start(cfg: AgentConfig) -> Result<Agent> {
                     nm_rx.clone(),
                 )));
             }
+            for (listen, host, port) in &cfg.forwards_udp {
+                let socket = UdpSocket::bind(listen)
+                    .await
+                    .with_context(|| format!("UDP 転送元 {listen} を待受できません"))?;
+                udp_fwd_addrs.push(socket.local_addr()?);
+                tasks.push(tokio::spawn(socks::serve_udp_forward(
+                    socket,
+                    host.clone(),
+                    *port,
+                    stack.clone(),
+                    nm_rx.clone(),
+                )));
+            }
             stack_handle = Some(stack);
         }
         Mode::Tun(name) => {
-            if !cfg.serve.is_empty() || !cfg.forwards.is_empty() {
+            if !cfg.serve.is_empty() || !cfg.serve_udp.is_empty() || !cfg.forwards.is_empty() {
                 warn!("TUN モードでは --serve / --forward は不要です (カーネルが直接通信します)");
             }
             tun::start(
@@ -377,8 +449,9 @@ pub async fn start(cfg: AgentConfig) -> Result<Agent> {
         &io,
         shared.clone(),
         cfg.no_direct,
-        control_addr,
+        control_addrs,
         cfg.extra_endpoints.clone(),
+        cfg.exit_node.clone(),
     );
     let engine = tokio::spawn(engine.run(io));
 
@@ -390,6 +463,7 @@ pub async fn start(cfg: AgentConfig) -> Result<Agent> {
         auth_key: cfg.auth_key.clone(),
         hostname: cfg.hostname.clone(),
         routes,
+        advertise_exit: cfg.advertise_exit,
     };
     tasks.push(tokio::spawn(control_client::run(
         ccfg,
@@ -420,17 +494,35 @@ pub async fn start(cfg: AgentConfig) -> Result<Agent> {
         dns: dns_addr,
         local_api: api_addr,
         forwards: fwd_addrs,
+        forwards_udp: udp_fwd_addrs,
         stack: stack_handle,
         cmd: cmd_tx,
         ctl_out: ctl_out_tx,
         engine,
         tasks,
+        portmap: None,
     };
     match tokio::time::timeout(Duration::from_secs(15), first_rx).await {
         Ok(Ok(Ok(()))) => info!("ネットワークに参加しました"),
         Ok(Ok(Err(m))) => bail!("{m}"),
         Ok(Err(_)) => bail!("コントロールクライアントが停止しました"),
+        Err(_) if cfg.require_registration => bail!("新しいノード鍵の登録がタイムアウトしました"),
         Err(_) => warn!("コントロールサーバに接続できていません (バックグラウンドで再試行します)"),
+    }
+    let mut agent = agent;
+    if cfg.upnp || cfg.nat_pmp.is_some() {
+        let (stop, stop_rx) = watch::channel(false);
+        let request = portmap::Request {
+            upnp: cfg.upnp,
+            nat_pmp: cfg.nat_pmp,
+            local: match cfg.bind_ip {
+                Some(IpAddr::V4(ip)) => Some(ip),
+                _ => None,
+            },
+            port: udp_addr.port(),
+        };
+        let task = tokio::spawn(portmap::run(request, agent.cmd.clone(), stop_rx));
+        agent.portmap = Some((stop, task));
     }
     Ok(agent)
 }

@@ -16,11 +16,13 @@ path = "src/main.rs"
 anyhow = "1.0.105"
 base64 = "0.23.1"
 clap = { version = "4.6.10", features = ["derive"] }
+igd-next = { version = "0.17.1", features = ["aio_tokio"] }
 netsim-core = { git = "https://github.com/ykwyuta/yy-network", rev = "7505e880e61fe55e6d1c4a1ff1d1ec63cfed451b" }
 rand = "0.10.5"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 snow = "0.10.3"
+socket2 = "0.6.7"
 tokio = { version = "1.54.2", features = ["full"] }
 tracing = "0.1.45"
 tracing-subscriber = "0.3.24"

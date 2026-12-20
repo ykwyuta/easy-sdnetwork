@@ -4,7 +4,7 @@
 
 use super::socks::{NetMapRx, lookup};
 use netsim_core::dns::{self, DnsMessage, RData, Rr};
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::UdpSocket;
@@ -18,6 +18,40 @@ pub fn answer(q: &DnsMessage, nm: &crate::proto::NetMap) -> Option<DnsMessage> {
     let domain = dns::norm(&nm.domain);
     let mut r = DnsMessage::answer_to(q);
     r.recursion_available = true;
+    if let Some(reverse) = name.strip_suffix(".ip6.arpa") {
+        let mut addr = 0u128;
+        let mut digits = 0;
+        for label in reverse.split('.').rev() {
+            if label.len() != 1 || digits == 32 {
+                return None;
+            }
+            addr = (addr << 4) | u128::from(u8::from_str_radix(label, 16).ok()?);
+            digits += 1;
+        }
+        let ip = Ipv6Addr::from(addr);
+        if digits != 32
+            || !(crate::ipv6::Cidr6 {
+                addr: crate::ipv6::PREFIX,
+                prefix: 64,
+            })
+            .contains(ip)
+        {
+            return None;
+        }
+        r.authoritative = true;
+        match std::iter::once(&nm.me)
+            .chain(&nm.peers)
+            .find(|p| p.ip6 == Some(ip))
+        {
+            Some(p) if matches!(q.qtype, dns::TYPE_PTR | dns::TYPE_ANY) => {
+                r.answers
+                    .push(Rr::new(&name, TTL, RData::Ptr(p.fqdn.clone())));
+            }
+            Some(_) => {}
+            None => r.rcode = dns::RCODE_NXDOMAIN,
+        }
+        return Some(r);
+    }
     if name.ends_with(".in-addr.arpa") {
         let parts: Vec<&str> = name.trim_end_matches(".in-addr.arpa").split('.').collect();
         if parts.len() == 4 {
@@ -58,6 +92,14 @@ pub fn answer(q: &DnsMessage, nm: &crate::proto::NetMap) -> Option<DnsMessage> {
             r.authoritative = true;
             if q.qtype == dns::TYPE_A || q.qtype == dns::TYPE_ANY {
                 r.answers.push(Rr::new(&name, TTL, RData::A(ip)));
+            }
+            if matches!(q.qtype, dns::TYPE_AAAA | dns::TYPE_ANY)
+                && let Some(ip6) = std::iter::once(&nm.me)
+                    .chain(&nm.peers)
+                    .find(|p| p.ip == ip)
+                    .and_then(|p| p.ip6)
+            {
+                r.answers.push(Rr::new(&name, TTL, RData::Aaaa(ip6)));
             }
             Some(r)
         }
@@ -144,12 +186,15 @@ mod tests {
             name: name.into(),
             fqdn: format!("{name}.esdn"),
             ip: ip.into(),
+            ip6: Some(crate::ipv6::node_address(ip.into())),
+            exit: false,
             endpoints: vec![],
             routes: vec![],
             tags: vec![],
             os: "linux".into(),
             online: true,
             last_seen: 0,
+            key_expires: None,
         }
     }
 
@@ -161,6 +206,7 @@ mod tests {
             domain: "esdn".into(),
             prefix: "100.64.0.0/10".parse().unwrap(),
             packet_filter: vec![],
+            packet_filter6: vec![],
             pending_routes: vec![],
         };
         let q = DnsMessage::query(1, "pc2.esdn", dns::TYPE_A);

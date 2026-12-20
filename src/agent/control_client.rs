@@ -19,6 +19,7 @@ pub struct ClientCfg {
     pub auth_key: Option<String>,
     pub hostname: String,
     pub routes: Vec<netsim_core::Ipv4Cidr>,
+    pub advertise_exit: bool,
 }
 
 enum End {
@@ -116,6 +117,8 @@ async fn session(
         os: std::env::consts::OS.into(),
         version: proto::VERSION.into(),
         advertise_routes: cfg.routes.clone(),
+        ipv6: true,
+        advertise_exit: cfg.advertise_exit,
         endpoints: shared.snapshot().endpoints,
     };
     if let Err(e) = w.send(&proto::json_frame(&login)).await {

@@ -10,7 +10,7 @@ use crate::private_endpoint::route_matches;
 use netsim_core::Ipv4Cidr;
 use netsim_core::acl::AclRule;
 use serde::{Deserialize, Serialize};
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 
 pub const KIND_JSON: u8 = b'J';
 pub const KIND_RELAY: u8 = b'R';
@@ -30,6 +30,10 @@ pub enum ClientMsg {
         advertise_routes: Vec<Ipv4Cidr>,
         #[serde(default)]
         endpoints: Vec<SocketAddr>,
+        #[serde(default)]
+        ipv6: bool,
+        #[serde(default)]
+        advertise_exit: bool,
     },
     /// Our candidate UDP endpoints changed.
     Endpoints { endpoints: Vec<SocketAddr> },
@@ -55,6 +59,10 @@ pub struct PeerInfo {
     pub name: String,
     pub fqdn: String,
     pub ip: Ipv4Addr,
+    #[serde(default)]
+    pub ip6: Option<Ipv6Addr>,
+    #[serde(default)]
+    pub exit: bool,
     pub endpoints: Vec<SocketAddr>,
     /// Approved subnet routes this node serves.
     pub routes: Vec<Ipv4Cidr>,
@@ -63,9 +71,25 @@ pub struct PeerInfo {
     pub online: bool,
     /// Unix seconds.
     pub last_seen: u64,
+    /// Unix time when the registered node key stops being accepted.
+    #[serde(default)]
+    pub key_expires: Option<u64>,
 }
 
 impl PeerInfo {
+    pub(crate) fn matches(&self, target: &str) -> bool {
+        let target = target.trim().trim_end_matches('.');
+        self.name.eq_ignore_ascii_case(target)
+            || self.fqdn.eq_ignore_ascii_case(target)
+            || target.parse::<Ipv4Addr>().ok() == Some(self.ip)
+            || self
+                .ip6
+                .is_some_and(|ip| target.parse::<Ipv6Addr>().ok() == Some(ip))
+    }
+
+    pub(crate) fn expired(&self, now: u64) -> bool {
+        self.key_expires.is_some_and(|expires| expires <= now)
+    }
     pub(crate) fn allows_ip(&self, ip: Ipv4Addr) -> bool {
         self.ip == ip || self.routes.iter().any(|route| route_matches(route, ip))
     }
@@ -89,6 +113,8 @@ pub struct NetMap {
     pub prefix: Ipv4Cidr,
     /// Inbound packet filter for this node (first match wins, implicit deny).
     pub packet_filter: Vec<AclRule>,
+    #[serde(default)]
+    pub packet_filter6: Vec<crate::policy::Acl6Rule>,
     /// Routes this node advertised that still wait for approval.
     #[serde(default)]
     pub pending_routes: Vec<Ipv4Cidr>,
@@ -146,6 +172,10 @@ pub enum AdminReq {
         node: String,
         routes: Vec<Ipv4Cidr>,
     },
+    ApproveExit {
+        node: String,
+        enabled: bool,
+    },
     SetTags {
         node: String,
         tags: Vec<String>,
@@ -171,6 +201,10 @@ pub struct PeerStatus {
     pub name: String,
     pub fqdn: String,
     pub ip: Ipv4Addr,
+    #[serde(default)]
+    pub ip6: Option<Ipv6Addr>,
+    #[serde(default)]
+    pub exit: bool,
     pub key: Key,
     pub os: String,
     pub online: bool,
@@ -190,6 +224,12 @@ pub struct Status {
     pub name: String,
     pub fqdn: String,
     pub ip: Option<Ipv4Addr>,
+    #[serde(default)]
+    pub ip6: Option<Ipv6Addr>,
+    #[serde(default)]
+    pub exit_node: Option<String>,
+    #[serde(default)]
+    pub key_expires: Option<u64>,
     pub key: Key,
     pub mode: String,
     pub endpoints: Vec<SocketAddr>,
