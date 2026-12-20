@@ -51,6 +51,9 @@ pub struct AgentConfig {
     /// Never use direct paths (always relay). For testing / strict networks.
     pub no_direct: bool,
     pub extra_endpoints: Vec<SocketAddr>,
+    /// TUN mode: serve MagicDNS on <overlay ip>:53 and register it with the
+    /// OS resolver (Windows NRPT / systemd-resolved) for the MagicDNS domain.
+    pub os_dns: bool,
 }
 
 impl AgentConfig {
@@ -73,6 +76,7 @@ impl AgentConfig {
             local_api: Some(SocketAddr::from(([127, 0, 0, 1], 41112))),
             no_direct: false,
             extra_endpoints: vec![],
+            os_dns: true,
         }
     }
 }
@@ -252,7 +256,14 @@ pub async fn start(cfg: AgentConfig) -> Result<Agent> {
             if !cfg.serve.is_empty() || !cfg.forwards.is_empty() {
                 warn!("TUN モードでは --serve / --forward は不要です (カーネルが直接通信します)");
             }
-            tun::start(name, nm_rx.clone(), dev_out_tx, dev_in_rx)?;
+            tun::start(
+                name,
+                nm_rx.clone(),
+                dev_out_tx,
+                dev_in_rx,
+                cfg.dns_upstream,
+                cfg.os_dns,
+            )?;
         }
     }
     if let Some(a) = cfg.dns {

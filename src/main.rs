@@ -137,7 +137,7 @@ struct UpArgs {
     /// ピア間通信の UDP ポート (0 = 自動)
     #[arg(long, default_value_t = 41641)]
     port: u16,
-    /// カーネルの TUN インターフェースを使う (Linux, root)。既定はユーザ空間モード
+    /// OS の仮想インターフェースを使う (Linux: TUN / Windows: Wintun、要管理者権限)。既定はユーザ空間モード
     #[arg(long, num_args = 0..=1, default_missing_value = "esdn0")]
     tun: Option<String>,
     /// SOCKS5 プロキシ (ユーザ空間モード)。"off" で無効
@@ -164,6 +164,9 @@ struct UpArgs {
     /// 直接通信を使わず常にリレーを使う
     #[arg(long)]
     relay_only: bool,
+    /// TUN モードで MagicDNS を OS の名前解決に登録しない
+    #[arg(long)]
+    no_os_dns: bool,
     /// 追加で広告するエンドポイント (ポートフォワード済みの公開アドレスなど)
     #[arg(long)]
     endpoint: Vec<SocketAddr>,
@@ -481,6 +484,7 @@ async fn up(a: UpArgs) -> Result<()> {
     cfg.local_api = Some(a.local_api);
     cfg.no_direct = a.relay_only;
     cfg.extra_endpoints = a.endpoint.clone();
+    cfg.os_dns = !a.no_os_dns;
 
     let mut agent = agent::start(cfg).await?;
     // remember the key and server only after a successful start

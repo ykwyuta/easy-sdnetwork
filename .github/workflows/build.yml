@@ -35,10 +35,25 @@ jobs:
         run: cargo test
       - name: Build release
         run: cargo build --release
+      - name: Fetch Wintun
+        shell: pwsh
+        run: |
+          Invoke-WebRequest https://www.wintun.net/builds/wintun-0.14.1.zip -OutFile wintun.zip
+          $h = (Get-FileHash wintun.zip -Algorithm SHA256).Hash
+          if ($h -ne "07C256185D6EE3652E09FA55C0B673E2624B565E02C4B9091C79CA7D2F24EF51") { throw "wintun.zip hash mismatch: $h" }
+          Expand-Archive wintun.zip -DestinationPath wintun
+          Copy-Item wintun\wintun\bin\amd64\wintun.dll target\release\
+          Copy-Item wintun\wintun\LICENSE.txt target\release\wintun-LICENSE.txt
+      - name: Windows TUN (Wintun) end-to-end
+        shell: pwsh
+        run: powershell -ExecutionPolicy Bypass -File scripts\windows-tun-test.ps1 target\release\esdn.exe
       - uses: actions/upload-artifact@v4
         with:
           name: esdn-windows-x64
-          path: target/release/esdn.exe
+          path: |
+            target/release/esdn.exe
+            target/release/wintun.dll
+            target/release/wintun-LICENSE.txt
 
   linux-release:
     runs-on: ubuntu-latest

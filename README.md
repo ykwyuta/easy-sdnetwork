@@ -35,7 +35,7 @@
 | ACL | Tailscale 風のポリシーファイル (グループ・タグ・ノード名・CIDR・ポート範囲)。サーバがノードごとのパケットフィルタにコンパイルして配布。ステートフル (戻りパケットは自動許可)。ファイル保存で即時反映 |
 | 暗号鍵ルーティング | 受信パケットの送信元 IP がそのピアに許された範囲か検査 (なりすまし防止) |
 | サブネットルータ | `--advertise-routes 192.168.1.0/24` で背後の LAN を公開 (管理者承認 or autoApprovers) |
-| 2 つの動作モード | **ユーザ空間モード** (既定・管理者権限不要・Windows/macOS/Linux): SOCKS5 プロキシ・ポート転送・`--serve` によるポート公開<br>**TUN モード** (Linux・root): 本物のネットワークインターフェース `esdn0`。全アプリがそのまま 100.x に通信 |
+| 2 つの動作モード | **ユーザ空間モード** (既定・管理者権限不要・Windows/macOS/Linux): SOCKS5 プロキシ・ポート転送・`--serve` によるポート公開<br>**TUN モード** (Linux / Windows・管理者権限): 本物のネットワークインターフェース `esdn0` (Windows は Wintun)。全アプリがそのまま 100.x や `ピア名.esdn` に通信 |
 | 管理 | CLI (`esdn admin ...`) と管理 Web 画面 (localhost のみ) |
 
 ## yy-network からの流用
@@ -117,15 +117,36 @@ curl --socks5-hostname 127.0.0.1:1055 http://server/
 SOCKS5 はオーバーレイ以外の宛先には普通に直接接続するので、ブラウザのプロキシに設定したままで使えます。
 ピアからの ping (ICMP echo) にはスタックが応答します。
 
-### TUN モード (Linux, root)
+### TUN モード (Linux / Windows, 管理者権限)
+
+OS に仮想ネットワークインターフェース `esdn0` を作り、OS 自身の TCP/IP スタックで通信します。
+ブラウザ・SSH・リモートデスクトップ・ファイル共有など、全てのアプリがそのまま使えます。
 
 ```sh
-sudo esdn up --tun            # インターフェース esdn0 を作成し 100.64.0.x/10 を設定
-ping 100.64.0.1
+# Linux (root)
+sudo esdn up --tun
+ping pc2.esdn
 ssh user@100.64.0.1
 ```
 
-ピアのサブネット経路も自動で `esdn0` に向けられます。
+```powershell
+# Windows (管理者として実行したターミナルで)
+esdn.exe up --tun
+ping pc2.esdn
+mstsc /v:pc2.esdn
+```
+
+* ピアのサブネット経路も自動で `esdn0` に向けられます。
+* **MagicDNS が OS の名前解決に組み込まれます。** オーバーレイアドレスの 53 番で DNS を待ち受け、
+  Windows では NRPT (名前解決ポリシーテーブル)、Linux では systemd-resolved (`resolvectl`) に
+  「`*.esdn` だけをここへ問い合わせる」よう登録します。それ以外の名前は今まで通りの DNS で解決されます
+  (不要なら `--no-os-dns`)。
+* **Windows では [Wintun](https://www.wintun.net/) ドライバを使います。** WireGuard 公式と同じドライバで、インストールは不要です。
+  CI の成果物 `esdn-windows-x64` には `wintun.dll` が同梱されています。自分でビルドした場合は wintun.net の zip から
+  `bin/amd64/wintun.dll` (ARM64 なら `bin/arm64/`) を `esdn.exe` と同じフォルダに置いてください。
+* Windows の新しいアダプタは「パブリック ネットワーク」に分類されるため、ピアから自分の PC のサービス (RDP・共有フォルダなど) へ
+  接続させたい場合は、そのアダプタをプライベートにするか、ファイアウォールで許可してください
+  (`Set-NetConnectionProfile -InterfaceAlias esdn0 -NetworkCategory Private`)。自分からピアへの接続は設定不要です。
 
 ### MagicDNS
 
@@ -223,7 +244,7 @@ cargo build --release          # target/release/esdn (Windows では esdn.exe)
 cargo test                     # 単体テスト + 実ソケットでのエンドツーエンドテスト
 ```
 
-GitHub Actions が Linux / Windows のバイナリをビルドし、NAT ラボを実行します。
+GitHub Actions が Linux / Windows のバイナリをビルドし、NAT ラボ (Linux) と Wintun を使った TUN モードの検証 (`scripts/windows-tun-test.ps1`、Windows) を実行します。
 
 ## 構成
 
@@ -244,17 +265,18 @@ src/
     netstack.rs      ユーザ空間 TCP/IP (netsim-core の TCP)
     socks.rs         SOCKS5 / ポート転送
     magicdns.rs      MagicDNS (netsim-core の DNS)
-    tun.rs           TUN デバイス (Linux)
+    tun.rs           TUN デバイス (Linux: /dev/net/tun, Windows: Wintun) と OS の DNS 連携
     control_client.rs  サーバとの接続・再接続
 tests/mesh.rs        サーバ + 3 ノードのエンドツーエンドテスト (直接/リレー/MagicDNS/サブネット/ACL)
 scripts/nat-lab.sh   NAT 越えラボ
+scripts/windows-tun-test.ps1  Windows TUN (Wintun) の検証
 ```
 
 ## 現時点の制限・注意
 
 * **セキュリティ監査は受けていません。** 暗号は実績ある `snow` (Noise) を使っていますが、プロトコル全体は独自実装です。重要な用途では WireGuard / Tailscale / Headscale を検討してください。
 * オーバーレイは IPv4 のみ (外側の UDP は IPv6 アドレスも扱えますが、エンドポイント探索は IPv4 中心)。
-* TUN モードは Linux のみ。Windows / macOS はユーザ空間モード (SOCKS5・ポート転送・`--serve`) で使います。
+* TUN モードは Linux と Windows のみ。macOS はユーザ空間モード (SOCKS5・ポート転送・`--serve`) で使います。
 * ユーザ空間モードが扱うのは TCP と ICMP echo のみ (UDP アプリの中継は未対応)。
 * 出口ノード (exit node)、ユーザアカウント / SSO 連携、鍵の有効期限、UPnP / NAT-PMP によるポート開放は未実装です。
 * リレーはコーディネーションサーバに内蔵されています (サーバは通信内容は読めませんが、誰と誰が通信しているかは分かります)。
