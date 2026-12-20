@@ -1,0 +1,99 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<title>easy-sdnetwork 管理</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  :root { --bg:#f6f7f9; --fg:#1d2330; --mut:#6b7385; --line:#dde1e8; --ok:#1f9d55; --off:#a0a6b3; --acc:#2f6fe4; }
+  @media (prefers-color-scheme: dark) { :root { --bg:#14171d; --fg:#e6e9ef; --mut:#9097a6; --line:#2a2f3a; --acc:#6c9bff; } }
+  * { box-sizing: border-box; }
+  body { margin:0; font:14px/1.5 system-ui, "Segoe UI", "Hiragino Sans", sans-serif; background:var(--bg); color:var(--fg); }
+  header { padding:16px 24px; border-bottom:1px solid var(--line); display:flex; gap:16px; align-items:baseline; flex-wrap:wrap; }
+  h1 { font-size:18px; margin:0; }
+  main { padding:16px 24px; max-width:1200px; }
+  .mut { color:var(--mut); }
+  table { border-collapse:collapse; width:100%; margin:8px 0 24px; }
+  th, td { text-align:left; padding:6px 8px; border-bottom:1px solid var(--line); vertical-align:top; }
+  th { font-weight:600; color:var(--mut); font-size:12px; }
+  code { font-family: ui-monospace, Consolas, monospace; font-size:12px; }
+  .dot { display:inline-block; width:8px; height:8px; border-radius:50%; margin-right:6px; }
+  .on { background:var(--ok); } .off { background:var(--off); }
+  button { font:inherit; padding:4px 10px; border:1px solid var(--line); border-radius:6px; background:transparent; color:var(--fg); cursor:pointer; }
+  button.primary { background:var(--acc); border-color:var(--acc); color:#fff; }
+  input[type=text] { font:inherit; padding:4px 8px; border:1px solid var(--line); border-radius:6px; background:transparent; color:var(--fg); }
+  .box { border:1px solid var(--line); border-radius:8px; padding:12px 16px; margin-bottom:16px; }
+  pre { white-space:pre-wrap; word-break:break-all; margin:8px 0 0; }
+  .err { color:#d64545; }
+</style>
+</head>
+<body>
+<header>
+  <h1>easy-sdnetwork</h1>
+  <span class="mut" id="info"></span>
+</header>
+<main>
+  <div class="box">
+    <strong>ノードを追加</strong>
+    <div style="margin-top:8px; display:flex; gap:8px; align-items:center; flex-wrap:wrap">
+      <label><input type="checkbox" id="reusable"> 再利用可能</label>
+      <input type="text" id="tags" placeholder="タグ (例: tag:server, 空欄可)" size="30">
+      <button class="primary" onclick="createKey()">認証キーを発行</button>
+    </div>
+    <pre id="join" class="mut"></pre>
+  </div>
+  <h2 style="font-size:15px">ノード</h2>
+  <table>
+    <thead><tr><th>名前</th><th>アドレス</th><th>OS</th><th>タグ</th><th>サブネット経路</th><th>エンドポイント</th><th></th></tr></thead>
+    <tbody id="nodes"></tbody>
+  </table>
+  <div id="msg" class="err"></div>
+</main>
+<script>
+async function api(req) {
+  const r = await fetch('/api', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Esdn': '1' }, body: JSON.stringify(req) });
+  const j = await r.json();
+  if (!j.ok) throw new Error(j.error);
+  return j.result;
+}
+const esc = s => String(s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+let serverKey = '', listen = '';
+async function refresh() {
+  try {
+    const info = await api({ cmd: 'info' });
+    serverKey = info.server_key; listen = info.listen;
+    document.getElementById('info').textContent = `${info.online}/${info.nodes} オンライン · ${info.prefix} · ドメイン ${info.domain} · サーバ鍵 ${info.server_key}`;
+    const nodes = await api({ cmd: 'nodes' });
+    document.getElementById('nodes').innerHTML = nodes.map(n => {
+      const pending = n.advertised_routes.filter(r => !n.routes.includes(r));
+      return `<tr>
+        <td><span class="dot ${n.online ? 'on' : 'off'}"></span>${esc(n.name)}<div class="mut">${esc(n.hostname)}</div></td>
+        <td><code>${esc(n.ip)}</code></td>
+        <td>${esc(n.os)}</td>
+        <td>${n.tags.map(esc).join('<br>')}</td>
+        <td>${n.routes.map(r => '<code>' + esc(r) + '</code>').join('<br>')}
+            ${pending.length ? `<div class="mut">承認待ち: ${pending.map(esc).join(', ')}</div>
+            <button onclick='approve(${JSON.stringify(n.name)}, ${JSON.stringify(n.advertised_routes)})'>承認</button>` : ''}</td>
+        <td>${n.endpoints.map(e => '<code>' + esc(e) + '</code>').join('<br>')}</td>
+        <td><button onclick='del(${JSON.stringify(n.name)})'>削除</button></td>
+      </tr>`;
+    }).join('') || '<tr><td colspan="7" class="mut">まだノードがありません</td></tr>';
+    document.getElementById('msg').textContent = '';
+  } catch (e) { document.getElementById('msg').textContent = e.message; }
+}
+async function createKey() {
+  const tags = document.getElementById('tags').value.split(',').map(s => s.trim()).filter(Boolean);
+  try {
+    const k = await api({ cmd: 'create_auth_key', reusable: document.getElementById('reusable').checked, tags });
+    const host = listen.startsWith('0.0.0.0') || listen.startsWith('[::]') ? '<サーバのアドレス>:' + listen.split(':').pop() : listen;
+    document.getElementById('join').textContent =
+      `参加コマンド (24 時間有効${k.reusable ? '・再利用可' : '・1 回限り'}):\nesdn up --control ${host} --control-key ${k.server_key} --auth-key ${k.auth_key}`;
+  } catch (e) { document.getElementById('msg').textContent = e.message; }
+}
+async function del(name) { if (confirm(name + ' を削除しますか?')) { await api({ cmd: 'delete_node', node: name }).catch(e => alert(e.message)); refresh(); } }
+async function approve(node, routes) { await api({ cmd: 'approve_routes', node, routes }).catch(e => alert(e.message)); refresh(); }
+refresh();
+setInterval(refresh, 3000);
+</script>
+</body>
+</html>

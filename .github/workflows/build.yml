@@ -1,0 +1,52 @@
+name: build
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - name: Format
+        run: cargo fmt --check
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Unit + end-to-end tests
+        run: cargo test
+      - name: NAT traversal lab (network namespaces, TUN, hole punching)
+        run: |
+          cargo build
+          sudo apt-get install -y iproute2 iputils-ping iptables
+          sudo scripts/nat-lab.sh target/debug/esdn
+          sudo SYMMETRIC=1 scripts/nat-lab.sh target/debug/esdn
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Test
+        run: cargo test
+      - name: Build release
+        run: cargo build --release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: esdn-windows-x64
+          path: target/release/esdn.exe
+
+  linux-release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build --release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: esdn-linux-x64
+          path: target/release/esdn

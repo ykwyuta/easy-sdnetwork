@@ -1,0 +1,423 @@
+//! The node agent (`esdn up`).
+
+pub mod control_client;
+pub mod engine;
+pub mod magicdns;
+pub mod netstack;
+pub mod socks;
+pub mod tun;
+
+use crate::keys::{Key, KeyPair};
+use crate::proto::{LocalReq, Status};
+use anyhow::{Context, Result, bail};
+use engine::{Cmd, CtlOut, Engine, EngineIo, PingResult};
+use netsim_core::Ipv4Cidr;
+use serde_json::json;
+use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use tokio::sync::{mpsc, oneshot, watch};
+use tokio::task::JoinHandle;
+use tracing::{info, warn};
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Mode {
+    /// Userspace TCP/IP (no privileges): SOCKS5, port forwards, --serve.
+    Userspace,
+    /// Kernel TUN interface with this name (Linux, root).
+    Tun(String),
+}
+
+#[derive(Clone, Debug)]
+pub struct AgentConfig {
+    pub control: String,
+    pub control_key: Key,
+    pub auth_key: Option<String>,
+    pub hostname: String,
+    pub key: KeyPair,
+    pub udp_port: u16,
+    pub bind_ip: Option<IpAddr>,
+    pub mode: Mode,
+    pub socks5: Option<SocketAddr>,
+    pub dns: Option<SocketAddr>,
+    pub dns_upstream: Option<SocketAddr>,
+    pub serve: Vec<(u16, String)>,
+    pub forwards: Vec<(SocketAddr, String, u16)>,
+    pub advertise_routes: Vec<Ipv4Cidr>,
+    pub local_api: Option<SocketAddr>,
+    /// Never use direct paths (always relay). For testing / strict networks.
+    pub no_direct: bool,
+    pub extra_endpoints: Vec<SocketAddr>,
+}
+
+impl AgentConfig {
+    pub fn new(control: &str, control_key: Key, key: KeyPair, hostname: &str) -> Self {
+        AgentConfig {
+            control: control.into(),
+            control_key,
+            auth_key: None,
+            hostname: hostname.into(),
+            key,
+            udp_port: 41641,
+            bind_ip: None,
+            mode: Mode::Userspace,
+            socks5: Some(SocketAddr::from(([127, 0, 0, 1], 1055))),
+            dns: Some(SocketAddr::from(([127, 0, 0, 1], 53535))),
+            dns_upstream: None,
+            serve: vec![],
+            forwards: vec![],
+            advertise_routes: vec![],
+            local_api: Some(SocketAddr::from(([127, 0, 0, 1], 41112))),
+            no_direct: false,
+            extra_endpoints: vec![],
+        }
+    }
+}
+
+/// Status shared between tasks.
+pub struct Shared {
+    st: Mutex<Status>,
+}
+
+impl Shared {
+    pub fn set(&self, f: impl FnOnce(&mut Status)) {
+        f(&mut self.st.lock().unwrap());
+    }
+    pub fn snapshot(&self) -> Status {
+        self.st.lock().unwrap().clone()
+    }
+}
+
+/// A running agent.
+pub struct Agent {
+    pub udp: SocketAddr,
+    pub socks5: Option<SocketAddr>,
+    pub dns: Option<SocketAddr>,
+    pub local_api: Option<SocketAddr>,
+    pub forwards: Vec<SocketAddr>,
+    pub stack: Option<netstack::Netstack>,
+    cmd: mpsc::Sender<Cmd>,
+    ctl_out: mpsc::Sender<CtlOut>,
+    engine: JoinHandle<()>,
+    tasks: Vec<JoinHandle<()>>,
+}
+
+impl Agent {
+    pub async fn status(&self) -> Result<Status> {
+        status(&self.cmd).await
+    }
+
+    pub async fn ping(&self, target: &str) -> Result<PingResult, String> {
+        ping(&self.cmd, target).await
+    }
+
+    pub async fn logout(&self) {
+        let _ = self.ctl_out.send(CtlOut::Logout).await;
+    }
+
+    /// Wait until the engine stops (removed / logged out).
+    pub async fn wait(&mut self) {
+        let _ = (&mut self.engine).await;
+    }
+
+    pub fn shutdown(&self) {
+        self.engine.abort();
+        for t in &self.tasks {
+            t.abort();
+        }
+    }
+}
+
+impl Drop for Agent {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+async fn status(cmd: &mpsc::Sender<Cmd>) -> Result<Status> {
+    let (tx, rx) = oneshot::channel();
+    cmd.send(Cmd::Status(tx))
+        .await
+        .ok()
+        .context("エンジン停止")?;
+    Ok(rx.await?)
+}
+
+async fn ping(cmd: &mpsc::Sender<Cmd>, target: &str) -> Result<PingResult, String> {
+    let (tx, rx) = oneshot::channel();
+    cmd.send(Cmd::Ping {
+        target: target.into(),
+        reply: tx,
+    })
+    .await
+    .map_err(|_| "エンジン停止".to_string())?;
+    rx.await.map_err(|_| "エンジン停止".to_string())?
+}
+
+pub async fn start(cfg: AgentConfig) -> Result<Agent> {
+    let bind = SocketAddr::new(
+        cfg.bind_ip.unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED)),
+        cfg.udp_port,
+    );
+    let udp = match UdpSocket::bind(bind).await {
+        Ok(u) => u,
+        Err(e) if cfg.udp_port != 0 => {
+            warn!("UDP {bind} を使えません ({e}) → 空きポートを使います");
+            UdpSocket::bind(SocketAddr::new(bind.ip(), 0)).await?
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let udp = Arc::new(udp);
+    let udp_addr = udp.local_addr()?;
+    let control_addr = tokio::net::lookup_host(&cfg.control)
+        .await
+        .with_context(|| format!("コントロールサーバ {} の名前解決に失敗", cfg.control))?
+        .find(|a| a.is_ipv4())
+        .or(None);
+
+    let shared = Arc::new(Shared {
+        st: Mutex::new(Status {
+            connected: false,
+            control: cfg.control.clone(),
+            name: String::new(),
+            fqdn: String::new(),
+            ip: None,
+            key: cfg.key.public,
+            mode: match &cfg.mode {
+                Mode::Userspace => "userspace".into(),
+                Mode::Tun(n) => format!("tun ({n})"),
+            },
+            endpoints: vec![],
+            peers: vec![],
+            pending_routes: vec![],
+            socks5: None,
+            dns: None,
+            message: None,
+        }),
+    });
+
+    let (ctl_out_tx, ctl_out_rx) = mpsc::channel(2048);
+    let (ctl_in_tx, ctl_in_rx) = mpsc::channel(2048);
+    let (dev_in_tx, dev_in_rx) = mpsc::channel::<Vec<u8>>(4096); // engine → device
+    let (dev_out_tx, dev_out_rx) = mpsc::channel::<Vec<u8>>(4096); // device → engine
+    let (cmd_tx, cmd_rx) = mpsc::channel(64);
+    let (nm_tx, nm_rx) = watch::channel(None);
+    let mut tasks = Vec::new();
+
+    let mut socks_addr = None;
+    let mut dns_addr = None;
+    let mut fwd_addrs = vec![];
+    let mut stack_handle = None;
+    match &cfg.mode {
+        Mode::Userspace => {
+            let stack = netstack::start(
+                netstack::StackConfig {
+                    serve: cfg.serve.iter().cloned().collect::<HashMap<_, _>>(),
+                    subnet_routes: cfg.advertise_routes.clone(),
+                },
+                nm_rx.clone(),
+                dev_in_rx,
+                dev_out_tx,
+            );
+            if let Some(a) = cfg.socks5 {
+                let l = TcpListener::bind(a)
+                    .await
+                    .with_context(|| format!("SOCKS5 {a} を待受できません"))?;
+                socks_addr = Some(l.local_addr()?);
+                tasks.push(tokio::spawn(socks::serve_socks5(
+                    l,
+                    stack.clone(),
+                    nm_rx.clone(),
+                )));
+            }
+            for (listen, host, port) in &cfg.forwards {
+                let l = TcpListener::bind(listen)
+                    .await
+                    .with_context(|| format!("転送元 {listen} を待受できません"))?;
+                fwd_addrs.push(l.local_addr()?);
+                tasks.push(tokio::spawn(socks::serve_forward(
+                    l,
+                    host.clone(),
+                    *port,
+                    stack.clone(),
+                    nm_rx.clone(),
+                )));
+            }
+            stack_handle = Some(stack);
+        }
+        Mode::Tun(name) => {
+            if !cfg.serve.is_empty() || !cfg.forwards.is_empty() {
+                warn!("TUN モードでは --serve / --forward は不要です (カーネルが直接通信します)");
+            }
+            tun::start(name, nm_rx.clone(), dev_out_tx, dev_in_rx)?;
+        }
+    }
+    if let Some(a) = cfg.dns {
+        let s = UdpSocket::bind(a)
+            .await
+            .with_context(|| format!("MagicDNS {a} を待受できません"))?;
+        dns_addr = Some(s.local_addr()?);
+        tasks.push(tokio::spawn(magicdns::serve(
+            s,
+            nm_rx.clone(),
+            cfg.dns_upstream,
+        )));
+    }
+    shared.set(|s| {
+        s.socks5 = socks_addr.map(|a| a.to_string());
+        s.dns = dns_addr.map(|a| a.to_string());
+    });
+
+    let io = EngineIo {
+        udp: udp.clone(),
+        ctl_out: ctl_out_tx.clone(),
+        ctl_in: ctl_in_rx,
+        dev_tx: dev_in_tx,
+        dev_rx: dev_out_rx,
+        cmd_rx,
+        netmap_tx: nm_tx,
+    };
+    let engine = Engine::new(
+        cfg.key.clone(),
+        &io,
+        shared.clone(),
+        cfg.no_direct,
+        control_addr,
+        cfg.extra_endpoints.clone(),
+    );
+    let engine = tokio::spawn(engine.run(io));
+
+    let (first_tx, first_rx) = oneshot::channel();
+    let ccfg = control_client::ClientCfg {
+        control: cfg.control.clone(),
+        server_key: cfg.control_key,
+        kp: cfg.key.clone(),
+        auth_key: cfg.auth_key.clone(),
+        hostname: cfg.hostname.clone(),
+        routes: cfg.advertise_routes.clone(),
+    };
+    tasks.push(tokio::spawn(control_client::run(
+        ccfg,
+        shared.clone(),
+        ctl_in_tx,
+        ctl_out_rx,
+        Some(first_tx),
+    )));
+
+    let mut api_addr = None;
+    if let Some(a) = cfg.local_api {
+        match TcpListener::bind(a).await {
+            Ok(l) => {
+                api_addr = Some(l.local_addr()?);
+                tasks.push(tokio::spawn(local_api(
+                    l,
+                    cmd_tx.clone(),
+                    ctl_out_tx.clone(),
+                )));
+            }
+            Err(e) => warn!("ローカル API {a} を待受できません: {e}"),
+        }
+    }
+
+    let agent = Agent {
+        udp: udp_addr,
+        socks5: socks_addr,
+        dns: dns_addr,
+        local_api: api_addr,
+        forwards: fwd_addrs,
+        stack: stack_handle,
+        cmd: cmd_tx,
+        ctl_out: ctl_out_tx,
+        engine,
+        tasks,
+    };
+    match tokio::time::timeout(Duration::from_secs(15), first_rx).await {
+        Ok(Ok(Ok(()))) => info!("ネットワークに参加しました"),
+        Ok(Ok(Err(m))) => bail!("{m}"),
+        Ok(Err(_)) => bail!("コントロールクライアントが停止しました"),
+        Err(_) => warn!("コントロールサーバに接続できていません (バックグラウンドで再試行します)"),
+    }
+    Ok(agent)
+}
+
+async fn local_api(l: TcpListener, cmd: mpsc::Sender<Cmd>, ctl: mpsc::Sender<CtlOut>) {
+    loop {
+        let Ok((s, peer)) = l.accept().await else {
+            continue;
+        };
+        if !peer.ip().is_loopback() {
+            continue;
+        }
+        let (cmd, ctl) = (cmd.clone(), ctl.clone());
+        tokio::spawn(async move {
+            let _ = local_conn(s, cmd, ctl).await;
+        });
+    }
+}
+
+async fn local_conn(s: TcpStream, cmd: mpsc::Sender<Cmd>, ctl: mpsc::Sender<CtlOut>) -> Result<()> {
+    let (r, mut w) = s.into_split();
+    let mut lines = BufReader::new(r).lines();
+    while let Some(line) = lines.next_line().await? {
+        let req: LocalReq = match serde_json::from_str(&line) {
+            Ok(r) => r,
+            Err(e) => {
+                w.write_all(format!("{}\n", json!({"error": e.to_string()})).as_bytes())
+                    .await?;
+                continue;
+            }
+        };
+        match req {
+            LocalReq::Status => {
+                let st = status(&cmd).await?;
+                w.write_all(format!("{}\n", serde_json::to_string(&st)?).as_bytes())
+                    .await?;
+            }
+            LocalReq::Ping { target, count } => {
+                for i in 0..count.max(1) {
+                    let line = match ping(&cmd, &target).await {
+                        Ok(r) => {
+                            json!({"name": r.name, "ip": r.ip.to_string(), "via": r.via, "rtt_ms": r.rtt.as_secs_f64() * 1000.0})
+                        }
+                        Err(e) => json!({"error": e}),
+                    };
+                    w.write_all(format!("{line}\n").as_bytes()).await?;
+                    if i + 1 < count {
+                        tokio::time::sleep(Duration::from_millis(500)).await;
+                    }
+                }
+                w.write_all(b"{\"done\":true}\n").await?;
+            }
+            LocalReq::Logout => {
+                let _ = ctl.send(CtlOut::Logout).await;
+                w.write_all(b"{\"ok\":true}\n").await?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Send a request to a running agent's local API and return the lines.
+pub async fn local_request(
+    addr: SocketAddr,
+    req: &LocalReq,
+    mut on_line: impl FnMut(serde_json::Value) -> bool,
+) -> Result<()> {
+    let s = TcpStream::connect(addr).await.with_context(|| {
+        format!("ローカル API {addr} に接続できません (esdn up は起動していますか?)")
+    })?;
+    let (r, mut w) = s.into_split();
+    w.write_all(format!("{}\n", serde_json::to_string(req)?).as_bytes())
+        .await?;
+    let mut lines = BufReader::new(r).lines();
+    while let Some(l) = lines.next_line().await? {
+        let v: serde_json::Value = serde_json::from_str(&l)?;
+        if !on_line(v) {
+            break;
+        }
+    }
+    Ok(())
+}

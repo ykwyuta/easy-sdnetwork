@@ -1,0 +1,24 @@
+// esdn control --policy examples/policy.json
+// 変更は保存するだけで自動的に再読み込みされ、全ノードに配布されます。
+{
+  // グループ: ノード名 / タグ / 他のグループを束ねる
+  "groups": {
+    "group:admins": ["alice-laptop", "tag:ops"],
+  },
+
+  "acls": [
+    // 管理者はどこへでも
+    { "action": "accept", "src": ["group:admins"], "dst": ["*:*"] },
+    // 誰でも Web サーバの 80/443 へ
+    { "action": "accept", "src": ["*"], "dst": ["tag:web:80,443"] },
+    // Web サーバから DB へは TCP 5432 のみ
+    { "action": "accept", "src": ["tag:web"], "proto": "tcp", "dst": ["tag:db:5432"] },
+    // サブネットルータ配下の社内 LAN へ SSH
+    { "action": "accept", "src": ["group:admins"], "dst": ["192.168.10.0/24:22"] },
+  ],
+
+  // tag:router のノードが広告した 192.168.0.0/16 内の経路は自動承認
+  "autoApprovers": {
+    "routes": { "192.168.0.0/16": ["tag:router"] },
+  },
+}

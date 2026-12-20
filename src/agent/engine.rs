@@ -1,0 +1,1164 @@
+//! The data-plane engine ("magicsock"): sessions, NAT traversal and routing.
+//!
+//! * One UDP socket carries everything: Noise handshakes, encrypted
+//!   transport messages and STUN.
+//! * A session is created lazily when the first packet for a peer appears.
+//!   The handshake is sent to every known endpoint of the peer *and* through
+//!   the relay, so the first working path wins.
+//! * Path discovery: encrypted pings are sent to all candidate endpoints;
+//!   a pong proves a direct path. A `CallMeMaybe` through the relay makes the
+//!   peer probe us at the same time, which opens the NAT pinholes on both
+//!   sides (UDP hole punching). Traffic moves from the relay to the best
+//!   direct path as soon as one answers, and falls back when it goes quiet.
+//! * Inbound IP packets are checked against the sender's allowed IPs
+//!   (cryptokey routing) and the ACL packet filter, with a stateful
+//!   connection table for replies.
+
+use super::Shared;
+use crate::keys::{Key, KeyPair};
+use crate::proto::{NetMap, PeerInfo, PeerStatus, Status};
+use crate::replay::ReplayWindow;
+use crate::stun;
+use crate::wire::{self, Inner, Outer};
+use netsim_core::Ipv4Cidr;
+use netsim_core::acl::{Acl, FlowKey, flow_key, reverse};
+use snow::StatelessTransportState;
+use std::collections::{HashMap, VecDeque};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::net::UdpSocket;
+use tokio::sync::{mpsc, oneshot, watch};
+use tracing::{debug, info, trace};
+
+const HANDSHAKE_RETRY: Duration = Duration::from_secs(2);
+const HANDSHAKE_GIVEUP: Duration = Duration::from_secs(20);
+const REKEY_AFTER: Duration = Duration::from_secs(120);
+const SESSION_MAX_AGE: Duration = Duration::from_secs(180);
+const PATH_TRUST: Duration = Duration::from_millis(6500);
+const HEARTBEAT: Duration = Duration::from_secs(2);
+const CALLME_EVERY: Duration = Duration::from_secs(5);
+const ACTIVE_FOR: Duration = Duration::from_secs(60);
+const CONNTRACK_TTL: Duration = Duration::from_secs(300);
+const MAX_QUEUE: usize = 128;
+const MAX_CANDIDATES: usize = 16;
+
+/// Messages from the control client.
+#[derive(Debug)]
+#[allow(clippy::large_enum_variant)]
+pub enum CtlIn {
+    NetMap(NetMap),
+    Relay(Key, Vec<u8>),
+    Connected(bool),
+    Error(String),
+    Removed,
+}
+
+/// Messages to the control client.
+#[derive(Debug)]
+pub enum CtlOut {
+    Relay(Key, Vec<u8>),
+    Endpoints(Vec<SocketAddr>),
+    Logout,
+}
+
+#[derive(Debug, Clone)]
+pub struct PingResult {
+    pub name: String,
+    pub ip: Ipv4Addr,
+    pub via: String,
+    pub rtt: Duration,
+}
+
+pub enum Cmd {
+    Status(oneshot::Sender<Status>),
+    Ping {
+        target: String,
+        reply: oneshot::Sender<Result<PingResult, String>>,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Path {
+    Direct(SocketAddr),
+    Relay,
+}
+
+impl std::fmt::Display for Path {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Path::Direct(a) => write!(f, "direct {a}"),
+            Path::Relay => f.write_str("relay"),
+        }
+    }
+}
+
+struct Session {
+    local: u32,
+    remote: u32,
+    t: StatelessTransportState,
+    send_ctr: u64,
+    replay: ReplayWindow,
+    created: Instant,
+    /// Responder sessions are confirmed by the first transport message.
+    confirmed: bool,
+}
+
+struct PendingHs {
+    idx: u32,
+    hs: snow::HandshakeState,
+    sent_at: Instant,
+    first_at: Instant,
+}
+
+#[derive(Default)]
+struct PathInfo {
+    last_pong: Option<Instant>,
+    latency: Option<Duration>,
+}
+
+struct Peer {
+    info: PeerInfo,
+    sessions: Vec<Session>,
+    hs: Option<PendingHs>,
+    queue: VecDeque<Vec<u8>>,
+    ping_queue: Vec<u64>,
+    last_init_ts: u64,
+    paths: HashMap<SocketAddr, PathInfo>,
+    best: Option<SocketAddr>,
+    last_heartbeat: Option<Instant>,
+    last_callme: Option<Instant>,
+    active_until: Option<Instant>,
+    last_handshake: Option<SystemTime>,
+    rx_bytes: u64,
+    tx_bytes: u64,
+}
+
+impl Peer {
+    fn new(info: PeerInfo) -> Peer {
+        Peer {
+            info,
+            sessions: vec![],
+            hs: None,
+            queue: VecDeque::new(),
+            ping_queue: vec![],
+            last_init_ts: 0,
+            paths: HashMap::new(),
+            best: None,
+            last_heartbeat: None,
+            last_callme: None,
+            active_until: None,
+            last_handshake: None,
+            rx_bytes: 0,
+            tx_bytes: 0,
+        }
+    }
+
+    fn alive(&self, a: &SocketAddr, now: Instant) -> bool {
+        self.paths
+            .get(a)
+            .and_then(|p| p.last_pong)
+            .is_some_and(|t| now.duration_since(t) < PATH_TRUST)
+    }
+
+    fn current_path(&self, now: Instant, no_direct: bool) -> Path {
+        match self.best {
+            Some(b) if !no_direct && self.alive(&b, now) => Path::Direct(b),
+            _ => Path::Relay,
+        }
+    }
+
+    /// Newest session that may be used for sending.
+    fn send_session(&mut self) -> Option<&mut Session> {
+        self.sessions
+            .iter_mut()
+            .rev()
+            .find(|s| s.confirmed && s.created.elapsed() < SESSION_MAX_AGE)
+    }
+
+    fn candidates(&self) -> Vec<SocketAddr> {
+        let mut v: Vec<SocketAddr> = self.info.endpoints.clone();
+        for a in self.paths.keys() {
+            if !v.contains(a) {
+                v.push(*a);
+            }
+        }
+        v.truncate(MAX_CANDIDATES);
+        v
+    }
+
+    fn choose_best(&mut self, now: Instant) {
+        let mut best: Option<(SocketAddr, Duration)> = None;
+        for (a, p) in &self.paths {
+            if !self.alive(a, now) {
+                continue;
+            }
+            let l = p.latency.unwrap_or(Duration::from_secs(1));
+            if best.is_none_or(|(_, bl)| l < bl) {
+                best = Some((*a, l));
+            }
+        }
+        // hysteresis: keep the current path unless the new one is clearly better
+        if let (Some(cur), Some((cand, cl))) = (self.best, best)
+            && cur != cand
+            && self.alive(&cur, now)
+        {
+            let curl = self.paths[&cur].latency.unwrap_or(Duration::from_secs(1));
+            if cl.as_micros() * 10 > curl.as_micros() * 7 {
+                return;
+            }
+        }
+        let new = best.map(|b| b.0);
+        if new != self.best {
+            match new {
+                Some(a) => info!("{} への経路: direct {a}", self.info.name),
+                None => info!("{} への経路: relay", self.info.name),
+            }
+            self.best = new;
+        }
+    }
+}
+
+struct PendingPing {
+    peer: Key,
+    path: Path,
+    sent: Instant,
+    reply: Option<oneshot::Sender<Result<PingResult, String>>>,
+}
+
+pub struct Engine {
+    kp: KeyPair,
+    udp: Arc<UdpSocket>,
+    ctl: mpsc::Sender<CtlOut>,
+    dev_tx: mpsc::Sender<Vec<u8>>,
+    shared: Arc<Shared>,
+    netmap_tx: watch::Sender<Option<Arc<NetMap>>>,
+    no_direct: bool,
+    peers: HashMap<Key, Peer>,
+    routes: Vec<(Ipv4Cidr, Key)>,
+    by_idx: HashMap<u32, Key>,
+    filter: Acl,
+    my_ip: Option<Ipv4Addr>,
+    conntrack: HashMap<FlowKey, Instant>,
+    pings: HashMap<u64, PendingPing>,
+    // endpoint discovery
+    control_addr: Option<SocketAddr>,
+    stun_tx: Option<(stun::TxId, Instant)>,
+    stun_seen: Option<SocketAddr>,
+    stun_ok_at: Option<Instant>,
+    local_ep: Option<SocketAddr>,
+    extra_endpoints: Vec<SocketAddr>,
+    endpoints: Vec<SocketAddr>,
+    last_gc: Instant,
+}
+
+fn unix_nanos() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0)
+}
+
+pub struct EngineIo {
+    pub udp: Arc<UdpSocket>,
+    pub ctl_out: mpsc::Sender<CtlOut>,
+    pub ctl_in: mpsc::Receiver<CtlIn>,
+    pub dev_tx: mpsc::Sender<Vec<u8>>,
+    pub dev_rx: mpsc::Receiver<Vec<u8>>,
+    pub cmd_rx: mpsc::Receiver<Cmd>,
+    pub netmap_tx: watch::Sender<Option<Arc<NetMap>>>,
+}
+
+impl Engine {
+    pub fn new(
+        kp: KeyPair,
+        io: &EngineIo,
+        shared: Arc<Shared>,
+        no_direct: bool,
+        control_addr: Option<SocketAddr>,
+        extra_endpoints: Vec<SocketAddr>,
+    ) -> Engine {
+        Engine {
+            kp,
+            udp: io.udp.clone(),
+            ctl: io.ctl_out.clone(),
+            dev_tx: io.dev_tx.clone(),
+            shared,
+            netmap_tx: io.netmap_tx.clone(),
+            no_direct,
+            peers: HashMap::new(),
+            routes: vec![],
+            by_idx: HashMap::new(),
+            filter: Acl {
+                name: "netmap".into(),
+                rules: vec![],
+            },
+            my_ip: None,
+            conntrack: HashMap::new(),
+            pings: HashMap::new(),
+            control_addr,
+            stun_tx: None,
+            stun_seen: None,
+            stun_ok_at: None,
+            local_ep: None,
+            extra_endpoints,
+            endpoints: vec![],
+            last_gc: Instant::now(),
+        }
+    }
+
+    pub async fn run(mut self, mut io: EngineIo) {
+        let mut buf = vec![0u8; 65536];
+        let mut tick = tokio::time::interval(Duration::from_millis(200));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        self.refresh_local_endpoint();
+        loop {
+            tokio::select! {
+                r = io.udp.recv_from(&mut buf) => {
+                    match r {
+                        Ok((n, from)) => {
+                            let from = canonical(from);
+                            let data = buf[..n].to_vec();
+                            self.on_datagram(&data, Path::Direct(from));
+                        }
+                        Err(e) => trace!("UDP 受信エラー: {e}"),
+                    }
+                }
+                m = io.ctl_in.recv() => {
+                    match m {
+                        Some(CtlIn::NetMap(nm)) => self.apply_netmap(nm),
+                        Some(CtlIn::Relay(src, data)) => self.on_relay(src, &data),
+                        Some(CtlIn::Connected(c)) => {
+                            self.shared.set(|s| { s.connected = c; if c { s.message = None; } });
+                        }
+                        Some(CtlIn::Error(e)) => self.shared.set(|s| s.message = Some(e)),
+                        Some(CtlIn::Removed) => {
+                            info!("このノードはネットワークから削除されました");
+                            self.shared.set(|s| { s.connected = false; s.message = Some("ネットワークから削除されました".into()); });
+                            return;
+                        }
+                        None => return,
+                    }
+                }
+                p = io.dev_rx.recv() => {
+                    match p { Some(p) => self.on_outbound(p), None => return }
+                }
+                c = io.cmd_rx.recv() => {
+                    match c {
+                        Some(Cmd::Status(tx)) => { let _ = tx.send(self.status()); }
+                        Some(Cmd::Ping { target, reply }) => self.cmd_ping(&target, reply),
+                        None => return,
+                    }
+                }
+                _ = tick.tick() => self.on_tick(),
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- netmap
+
+    fn apply_netmap(&mut self, nm: NetMap) {
+        if self.my_ip != Some(nm.me.ip) {
+            info!("自ノード: {} ({})", nm.me.fqdn, nm.me.ip);
+        }
+        self.my_ip = Some(nm.me.ip);
+        let keep: Vec<Key> = nm.peers.iter().map(|p| p.key).collect();
+        self.peers.retain(|k, p| {
+            let k2 = keep.contains(k);
+            if !k2 {
+                info!("ピア削除: {}", p.info.name);
+            }
+            k2
+        });
+        self.by_idx.retain(|_, k| keep.contains(k));
+        for p in &nm.peers {
+            match self.peers.get_mut(&p.key) {
+                Some(e) => e.info = p.clone(),
+                None => {
+                    debug!("ピア追加: {} {}", p.name, p.ip);
+                    self.peers.insert(p.key, Peer::new(p.clone()));
+                }
+            }
+        }
+        let mut routes: Vec<(Ipv4Cidr, Key)> = nm
+            .peers
+            .iter()
+            .flat_map(|p| p.allowed_ips().into_iter().map(move |c| (c, p.key)))
+            .collect();
+        routes.sort_by_key(|r| std::cmp::Reverse(r.0.prefix));
+        self.routes = routes;
+        self.filter.rules = nm.packet_filter.clone();
+        self.shared.set(|s| {
+            s.name = nm.me.name.clone();
+            s.fqdn = nm.me.fqdn.clone();
+            s.ip = Some(nm.me.ip);
+            s.pending_routes = nm.pending_routes.clone();
+        });
+        self.netmap_tx.send_replace(Some(Arc::new(nm)));
+    }
+
+    fn route(&self, dst: Ipv4Addr) -> Option<Key> {
+        self.routes
+            .iter()
+            .find(|(c, _)| c.contains(dst))
+            .map(|(_, k)| *k)
+    }
+
+    // ------------------------------------------------------------------ send
+
+    fn send_raw(&self, to: &Key, path: Path, data: &[u8]) {
+        match path {
+            Path::Direct(a) => {
+                if let Err(e) = self.udp.try_send_to(data, a) {
+                    trace!("UDP 送信失敗 {a}: {e}");
+                }
+            }
+            Path::Relay => {
+                let _ = self.ctl.try_send(CtlOut::Relay(*to, data.to_vec()));
+            }
+        }
+    }
+
+    /// Encrypt and send on the peer's newest session. Returns false when
+    /// there is no usable session.
+    fn send_inner(&mut self, key: &Key, inner: &Inner, path: Option<Path>) -> bool {
+        let now = Instant::now();
+        let no_direct = self.no_direct;
+        let Some(peer) = self.peers.get_mut(key) else {
+            return false;
+        };
+        let path = path.unwrap_or_else(|| peer.current_path(now, no_direct));
+        let Some(s) = peer.send_session() else {
+            return false;
+        };
+        let pt = inner.encode();
+        let mut out = wire::data_header(s.remote, s.send_ctr);
+        let hl = out.len();
+        out.resize(hl + pt.len() + 16, 0);
+        let Ok(n) = s.t.write_message(s.send_ctr, &pt, &mut out[hl..]) else {
+            return false;
+        };
+        out.truncate(hl + n);
+        s.send_ctr += 1;
+        if let Inner::Ip(p) = inner {
+            peer.tx_bytes += p.len() as u64;
+        }
+        let k = *key;
+        self.send_raw(&k, path, &out);
+        true
+    }
+
+    fn send_ip(&mut self, key: Key, pkt: Vec<u8>) {
+        let now = Instant::now();
+        let Some(peer) = self.peers.get_mut(&key) else {
+            return;
+        };
+        peer.active_until = Some(now + ACTIVE_FOR);
+        let needs_rekey = peer
+            .send_session()
+            .is_some_and(|s| s.created.elapsed() > REKEY_AFTER);
+        let inner = Inner::Ip(pkt);
+        if self.send_inner(&key, &inner, None) {
+            if needs_rekey {
+                self.start_handshake(key, false);
+            }
+            return;
+        }
+        let Inner::Ip(pkt) = inner else {
+            unreachable!()
+        };
+        let peer = self.peers.get_mut(&key).unwrap();
+        if peer.queue.len() >= MAX_QUEUE {
+            peer.queue.pop_front();
+        }
+        peer.queue.push_back(pkt);
+        self.start_handshake(key, false);
+    }
+
+    fn new_index(&self) -> u32 {
+        loop {
+            let i: u32 = rand::random();
+            if i != 0 && !self.by_idx.contains_key(&i) {
+                return i;
+            }
+        }
+    }
+
+    fn start_handshake(&mut self, key: Key, retry: bool) {
+        let now = Instant::now();
+        let idx = self.new_index();
+        let Some(peer) = self.peers.get_mut(&key) else {
+            return;
+        };
+        let first_at = match &peer.hs {
+            Some(h) if !retry => {
+                if now.duration_since(h.sent_at) < HANDSHAKE_RETRY {
+                    return;
+                }
+                h.first_at
+            }
+            Some(h) => h.first_at,
+            None => now,
+        };
+        if let Some(old) = peer.hs.take() {
+            self.by_idx.remove(&old.idx);
+        }
+        let Ok(mut hs) = self.kp.initiator(&peer.info.key) else {
+            return;
+        };
+        let mut buf = vec![0u8; 256];
+        let Ok(n) = hs.write_message(&unix_nanos().to_be_bytes(), &mut buf) else {
+            return;
+        };
+        let pkt = wire::init(idx, &buf[..n]);
+        debug!("{} へハンドシェイク開始 (idx {idx:08x})", peer.info.name);
+        let cands = if self.no_direct {
+            vec![]
+        } else {
+            peer.candidates()
+        };
+        peer.hs = Some(PendingHs {
+            idx,
+            hs,
+            sent_at: now,
+            first_at,
+        });
+        self.by_idx.insert(idx, key);
+        for c in cands {
+            self.send_raw(&key, Path::Direct(c), &pkt);
+        }
+        self.send_raw(&key, Path::Relay, &pkt);
+    }
+
+    // --------------------------------------------------------------- receive
+
+    /// A datagram the relay delivered. The relay vouches for the sender's
+    /// key only loosely; every message is still authenticated by Noise.
+    fn on_relay(&mut self, src: Key, data: &[u8]) {
+        if self.peers.contains_key(&src) {
+            self.on_datagram(data, Path::Relay);
+        }
+    }
+
+    fn on_datagram(&mut self, data: &[u8], path: Path) {
+        if let Path::Direct(from) = path {
+            if stun::is_stun(data) {
+                self.on_stun(data, from);
+                return;
+            }
+            if self.no_direct {
+                return;
+            }
+        }
+        match wire::parse_outer(data) {
+            Some(Outer::Init { sender, noise }) => self.on_init(sender, noise, path),
+            Some(Outer::Resp {
+                sender,
+                receiver,
+                noise,
+            }) => self.on_resp(sender, receiver, noise, path),
+            Some(Outer::Data {
+                receiver,
+                counter,
+                ct,
+            }) => self.on_data(receiver, counter, ct, path),
+            None => {}
+        }
+    }
+
+    fn on_init(&mut self, sender: u32, noise: &[u8], path: Path) {
+        let Ok(mut hs) = self.kp.responder() else {
+            return;
+        };
+        let mut p = [0u8; 64];
+        let Ok(n) = hs.read_message(noise, &mut p) else {
+            trace!("不正なハンドシェイク");
+            return;
+        };
+        let Some(key) = hs.get_remote_static().and_then(Key::from_slice) else {
+            return;
+        };
+        if n < 8 {
+            return;
+        }
+        let ts = u64::from_be_bytes(p[..8].try_into().unwrap());
+        let idx = self.new_index();
+        let Some(peer) = self.peers.get_mut(&key) else {
+            debug!("未知のノード {} からのハンドシェイクを破棄", key.short());
+            return;
+        };
+        if ts <= peer.last_init_ts {
+            trace!(
+                "{} からの古いハンドシェイク (再送/リプレイ) を破棄",
+                peer.info.name
+            );
+            return;
+        }
+        peer.last_init_ts = ts;
+        let mut out = vec![0u8; 256];
+        let Ok(m) = hs.write_message(&[], &mut out) else {
+            return;
+        };
+        let Ok(t) = hs.into_stateless_transport_mode() else {
+            return;
+        };
+        let resp = wire::resp(idx, sender, &out[..m]);
+        debug!("{} からハンドシェイク受信 ({path})", peer.info.name);
+        peer.sessions.push(Session {
+            local: idx,
+            remote: sender,
+            t,
+            send_ctr: 0,
+            replay: ReplayWindow::new(),
+            created: Instant::now(),
+            confirmed: false,
+        });
+        peer.last_handshake = Some(SystemTime::now());
+        let dropped: Vec<u32> = if peer.sessions.len() > 3 {
+            peer.sessions
+                .drain(..peer.sessions.len() - 3)
+                .map(|s| s.local)
+                .collect()
+        } else {
+            vec![]
+        };
+        if let Path::Direct(a) = path {
+            peer.paths.entry(a).or_default();
+        }
+        for d in dropped {
+            self.by_idx.remove(&d);
+        }
+        self.by_idx.insert(idx, key);
+        self.send_raw(&key, path, &resp);
+    }
+
+    fn on_resp(&mut self, sender: u32, receiver: u32, noise: &[u8], path: Path) {
+        let Some(key) = self.by_idx.get(&receiver).copied() else {
+            return;
+        };
+        let Some(peer) = self.peers.get_mut(&key) else {
+            return;
+        };
+        let Some(pending) = peer.hs.as_mut() else {
+            return;
+        };
+        if pending.idx != receiver {
+            return;
+        }
+        let mut p = [0u8; 64];
+        if pending.hs.read_message(noise, &mut p).is_err() {
+            return;
+        }
+        let pending = peer.hs.take().unwrap();
+        let Ok(t) = pending.hs.into_stateless_transport_mode() else {
+            return;
+        };
+        debug!("{} とのセッション確立 ({path})", peer.info.name);
+        peer.sessions.push(Session {
+            local: receiver,
+            remote: sender,
+            t,
+            send_ctr: 0,
+            replay: ReplayWindow::new(),
+            created: Instant::now(),
+            confirmed: true,
+        });
+        peer.last_handshake = Some(SystemTime::now());
+        let dropped: Vec<u32> = if peer.sessions.len() > 3 {
+            peer.sessions
+                .drain(..peer.sessions.len() - 3)
+                .map(|s| s.local)
+                .collect()
+        } else {
+            vec![]
+        };
+        for d in dropped {
+            self.by_idx.remove(&d);
+        }
+        if let Path::Direct(a) = path {
+            peer.paths.entry(a).or_default();
+        }
+        let queued: Vec<Vec<u8>> = peer.queue.drain(..).collect();
+        let pings = std::mem::take(&mut peer.ping_queue);
+        // confirm the session on the responder side
+        self.send_inner(&key, &Inner::Keepalive, Some(path));
+        for q in queued {
+            self.send_inner(&key, &Inner::Ip(q), None);
+        }
+        for tx in pings {
+            if let Some(pp) = self.pings.get_mut(&tx) {
+                pp.sent = Instant::now();
+                let path = self
+                    .peers
+                    .get(&key)
+                    .map(|p| p.current_path(Instant::now(), self.no_direct))
+                    .unwrap_or(Path::Relay);
+                self.pings.get_mut(&tx).unwrap().path = path;
+                self.send_inner(&key, &Inner::Ping { tx }, Some(path));
+            }
+        }
+        self.heartbeat(key, true);
+    }
+
+    fn on_data(&mut self, receiver: u32, counter: u64, ct: &[u8], path: Path) {
+        let Some(key) = self.by_idx.get(&receiver).copied() else {
+            return;
+        };
+        let Some(peer) = self.peers.get_mut(&key) else {
+            return;
+        };
+        let Some(s) = peer.sessions.iter_mut().find(|s| s.local == receiver) else {
+            return;
+        };
+        let mut pt = vec![0u8; ct.len()];
+        let Ok(n) = s.t.read_message(counter, ct, &mut pt) else {
+            return;
+        };
+        if !s.replay.check_and_update(counter) {
+            return;
+        }
+        pt.truncate(n);
+        if !s.confirmed {
+            s.confirmed = true;
+            debug!("{} とのセッションを確認 ({path})", peer.info.name);
+        }
+        if let Path::Direct(a) = path
+            && !peer.paths.contains_key(&a)
+            && peer.paths.len() < MAX_CANDIDATES
+        {
+            peer.paths.insert(a, PathInfo::default());
+        }
+        let Some(inner) = Inner::decode(&pt) else {
+            return;
+        };
+        match inner {
+            Inner::Ip(p) => {
+                peer.rx_bytes += p.len() as u64;
+                peer.active_until = Some(Instant::now() + ACTIVE_FOR);
+                self.on_inbound(key, p);
+            }
+            Inner::Ping { tx } => {
+                let seen = if let Path::Direct(a) = path {
+                    Some(a)
+                } else {
+                    None
+                };
+                self.send_inner(&key, &Inner::Pong { tx, seen }, Some(path));
+            }
+            Inner::Pong { tx, .. } => self.on_pong(key, tx, path),
+            Inner::CallMeMaybe { endpoints } => {
+                let peer = self.peers.get_mut(&key).unwrap();
+                for e in endpoints.into_iter().take(MAX_CANDIDATES) {
+                    if peer.paths.len() < MAX_CANDIDATES {
+                        peer.paths.entry(canonical(e)).or_default();
+                    }
+                }
+                peer.active_until = Some(Instant::now() + ACTIVE_FOR);
+                debug!("{} から CallMeMaybe: 直接経路を探索", peer.info.name);
+                self.heartbeat(key, true);
+            }
+            Inner::Keepalive => {}
+        }
+    }
+
+    fn on_pong(&mut self, key: Key, tx: u64, path: Path) {
+        let Some(pp) = self.pings.remove(&tx) else {
+            return;
+        };
+        if pp.peer != key {
+            return;
+        }
+        let now = Instant::now();
+        let rtt = now.duration_since(pp.sent);
+        let peer = self.peers.get_mut(&key).unwrap();
+        if let Path::Direct(a) = path {
+            let pi = peer.paths.entry(a).or_default();
+            pi.last_pong = Some(now);
+            pi.latency = Some(match pi.latency {
+                Some(l) => (l * 3 + rtt) / 4,
+                None => rtt,
+            });
+            peer.choose_best(now);
+        }
+        if let Some(r) = pp.reply {
+            let _ = r.send(Ok(PingResult {
+                name: peer.info.name.clone(),
+                ip: peer.info.ip,
+                via: path.to_string(),
+                rtt,
+            }));
+        }
+    }
+
+    fn on_inbound(&mut self, from: Key, pkt: Vec<u8>) {
+        let Some((src, dst)) = wire::ipv4_addrs(&pkt) else {
+            return;
+        };
+        let peer = &self.peers[&from];
+        // cryptokey routing: the source must be one the peer may use
+        if !peer.info.allowed_ips().iter().any(|c| c.contains(src)) {
+            debug!("{} からの送信元 {src} は許可されていません", peer.info.name);
+            return;
+        }
+        let Some(p) = wire::decode_ipv4(&pkt) else {
+            return;
+        };
+        let ok = match flow_key(&p) {
+            Some(k) if self.conntrack.contains_key(&reverse(k)) => true,
+            _ => {
+                let (ok, rule) = self.filter.evaluate(&p);
+                if !ok {
+                    debug!("ACL で拒否: {src} → {dst} ({rule})");
+                }
+                ok
+            }
+        };
+        if ok {
+            if let Some(k) = flow_key(&p) {
+                // remember allowed inbound flows too so our replies pass
+                self.conntrack.insert(k, Instant::now());
+            }
+            let _ = self.dev_tx.try_send(pkt);
+        }
+    }
+
+    fn on_outbound(&mut self, pkt: Vec<u8>) {
+        let Some((_, dst)) = wire::ipv4_addrs(&pkt) else {
+            return;
+        };
+        if Some(dst) == self.my_ip {
+            let _ = self.dev_tx.try_send(pkt);
+            return;
+        }
+        let Some(key) = self.route(dst) else {
+            trace!("{dst} への経路がありません");
+            return;
+        };
+        if let Some(p) = wire::decode_ipv4(&pkt)
+            && let Some(k) = flow_key(&p)
+        {
+            self.conntrack.insert(k, Instant::now());
+        }
+        self.send_ip(key, pkt);
+    }
+
+    // ------------------------------------------------------- path discovery
+
+    fn send_ping(
+        &mut self,
+        key: Key,
+        path: Path,
+        reply: Option<oneshot::Sender<Result<PingResult, String>>>,
+    ) {
+        let tx: u64 = rand::random();
+        self.pings.insert(
+            tx,
+            PendingPing {
+                peer: key,
+                path,
+                sent: Instant::now(),
+                reply,
+            },
+        );
+        self.send_inner(&key, &Inner::Ping { tx }, Some(path));
+    }
+
+    /// Probe direct paths. `force` probes every candidate now.
+    fn heartbeat(&mut self, key: Key, force: bool) {
+        if self.no_direct {
+            return;
+        }
+        let now = Instant::now();
+        let Some(peer) = self.peers.get_mut(&key) else {
+            return;
+        };
+        if peer.send_session().is_none() {
+            return;
+        }
+        if !force
+            && peer
+                .last_heartbeat
+                .is_some_and(|t| now.duration_since(t) < HEARTBEAT)
+        {
+            return;
+        }
+        peer.last_heartbeat = Some(now);
+        peer.choose_best(now);
+        let targets: Vec<SocketAddr> = match peer.best {
+            Some(b) if !force && peer.alive(&b, now) => vec![b],
+            _ => peer.candidates(),
+        };
+        let callme = peer.best.is_none_or(|b| !peer.alive(&b, now))
+            && peer
+                .last_callme
+                .is_none_or(|t| now.duration_since(t) >= CALLME_EVERY);
+        if callme {
+            peer.last_callme = Some(now);
+        }
+        for t in targets {
+            self.send_ping(key, Path::Direct(t), None);
+        }
+        if callme && !self.endpoints.is_empty() {
+            let eps = self.endpoints.clone();
+            self.send_inner(
+                &key,
+                &Inner::CallMeMaybe { endpoints: eps },
+                Some(Path::Relay),
+            );
+        }
+    }
+
+    fn cmd_ping(&mut self, target: &str, reply: oneshot::Sender<Result<PingResult, String>>) {
+        let Some(key) = self.resolve_peer(target) else {
+            let _ = reply.send(Err(format!("ピアが見つかりません: {target}")));
+            return;
+        };
+        let now = Instant::now();
+        let no_direct = self.no_direct;
+        let peer = self.peers.get_mut(&key).unwrap();
+        peer.active_until = Some(now + ACTIVE_FOR);
+        let path = peer.current_path(now, no_direct);
+        if peer.send_session().is_none() {
+            let tx: u64 = rand::random();
+            peer.ping_queue.push(tx);
+            self.pings.insert(
+                tx,
+                PendingPing {
+                    peer: key,
+                    path,
+                    sent: now,
+                    reply: Some(reply),
+                },
+            );
+            self.start_handshake(key, false);
+            return;
+        }
+        self.send_ping(key, path, Some(reply));
+        self.heartbeat(key, false);
+    }
+
+    fn resolve_peer(&self, t: &str) -> Option<Key> {
+        let t = t.trim().trim_end_matches('.');
+        if let Ok(ip) = t.parse::<Ipv4Addr>() {
+            return self
+                .peers
+                .values()
+                .find(|p| p.info.ip == ip)
+                .map(|p| p.info.key);
+        }
+        self.peers
+            .values()
+            .find(|p| p.info.name.eq_ignore_ascii_case(t) || p.info.fqdn.eq_ignore_ascii_case(t))
+            .map(|p| p.info.key)
+    }
+
+    // ------------------------------------------------------------ endpoints
+
+    fn refresh_local_endpoint(&mut self) {
+        let Ok(la) = self.udp.local_addr() else {
+            return;
+        };
+        let ip = if la.ip().is_unspecified() {
+            let target = self
+                .control_addr
+                .unwrap_or_else(|| SocketAddr::from(([192, 0, 2, 1], 9)));
+            let probe = std::net::UdpSocket::bind(if target.is_ipv4() {
+                "0.0.0.0:0"
+            } else {
+                "[::]:0"
+            })
+            .and_then(|s| s.connect(target).and_then(|_| s.local_addr()));
+            match probe {
+                Ok(a) => a.ip(),
+                Err(_) => return,
+            }
+        } else {
+            la.ip()
+        };
+        self.local_ep = Some(canonical(SocketAddr::new(ip, la.port())));
+        self.update_endpoints();
+    }
+
+    fn update_endpoints(&mut self) {
+        let mut v = Vec::new();
+        for e in self
+            .local_ep
+            .iter()
+            .chain(self.stun_seen.iter())
+            .chain(self.extra_endpoints.iter())
+        {
+            if !v.contains(e) {
+                v.push(*e);
+            }
+        }
+        if v != self.endpoints {
+            info!("自ノードのエンドポイント: {v:?}");
+            self.endpoints = v.clone();
+            self.shared.set(|s| s.endpoints = v.clone());
+            let _ = self.ctl.try_send(CtlOut::Endpoints(v));
+        }
+    }
+
+    fn on_stun(&mut self, data: &[u8], _from: SocketAddr) {
+        let Some((tx, addr)) = stun::parse_response(data) else {
+            return;
+        };
+        if self.stun_tx.map(|t| t.0) != Some(tx) {
+            return;
+        }
+        self.stun_tx = None;
+        self.stun_ok_at = Some(Instant::now());
+        let addr = canonical(addr);
+        if self.stun_seen != Some(addr) {
+            debug!("STUN: 外部から見たアドレス {addr}");
+            self.stun_seen = Some(addr);
+            self.update_endpoints();
+        }
+    }
+
+    fn stun_tick(&mut self, now: Instant) {
+        let Some(ca) = self.control_addr else { return };
+        let due = match (self.stun_ok_at, self.stun_tx) {
+            (_, Some((_, sent))) => now.duration_since(sent) > Duration::from_secs(2),
+            (Some(ok), None) => now.duration_since(ok) > Duration::from_secs(30),
+            (None, None) => true,
+        };
+        if due {
+            let tx: stun::TxId = rand::random();
+            self.stun_tx = Some((tx, now));
+            let _ = self.udp.try_send_to(&stun::request(&tx), ca);
+            if self
+                .stun_ok_at
+                .is_none_or(|t| now.duration_since(t) > Duration::from_secs(60))
+            {
+                self.refresh_local_endpoint();
+            }
+        }
+    }
+
+    // ----------------------------------------------------------------- tick
+
+    fn on_tick(&mut self) {
+        let now = Instant::now();
+        self.stun_tick(now);
+        let keys: Vec<Key> = self.peers.keys().copied().collect();
+        for key in keys {
+            let peer = self.peers.get_mut(&key).unwrap();
+            // expire old sessions
+            let before: Vec<u32> = peer.sessions.iter().map(|s| s.local).collect();
+            peer.sessions
+                .retain(|s| s.created.elapsed() < SESSION_MAX_AGE + Duration::from_secs(30));
+            for idx in before {
+                if !peer.sessions.iter().any(|s| s.local == idx)
+                    && peer.hs.as_ref().is_none_or(|h| h.idx != idx)
+                {
+                    self.by_idx.remove(&idx);
+                }
+            }
+            let peer = self.peers.get_mut(&key).unwrap();
+            // handshake retransmission
+            if let Some(h) = &peer.hs {
+                if now.duration_since(h.first_at) > HANDSHAKE_GIVEUP {
+                    debug!("{} とのハンドシェイクを断念", peer.info.name);
+                    let idx = h.idx;
+                    peer.hs = None;
+                    peer.queue.clear();
+                    let pq = std::mem::take(&mut peer.ping_queue);
+                    self.by_idx.remove(&idx);
+                    for tx in pq {
+                        if let Some(PendingPing { reply: Some(r), .. }) = self.pings.remove(&tx) {
+                            let _ = r.send(Err("ハンドシェイクがタイムアウトしました".into()));
+                        }
+                    }
+                    continue;
+                }
+                if now.duration_since(h.sent_at) >= HANDSHAKE_RETRY {
+                    self.start_handshake(key, true);
+                    continue;
+                }
+            }
+            let peer = self.peers.get_mut(&key).unwrap();
+            let active = peer.active_until.is_some_and(|t| t > now);
+            if active {
+                self.heartbeat(key, false);
+            } else {
+                let p = self.peers.get_mut(&key).unwrap();
+                p.choose_best(now);
+            }
+        }
+        // ping timeouts
+        let expired: Vec<u64> = self
+            .pings
+            .iter()
+            .filter(|(_, p)| now.duration_since(p.sent) > Duration::from_secs(5))
+            .map(|(k, _)| *k)
+            .collect();
+        for tx in expired {
+            if let Some(PendingPing { reply: Some(r), .. }) = self.pings.remove(&tx) {
+                let _ = r.send(Err("タイムアウト".into()));
+            }
+        }
+        if now.duration_since(self.last_gc) > Duration::from_secs(10) {
+            self.last_gc = now;
+            self.conntrack
+                .retain(|_, t| now.duration_since(*t) < CONNTRACK_TTL);
+        }
+    }
+
+    fn status(&self) -> Status {
+        let now = Instant::now();
+        let mut s = self.shared.snapshot();
+        let mut peers: Vec<PeerStatus> = self
+            .peers
+            .values()
+            .map(|p| {
+                let path = if p.send_session_ref().is_none() {
+                    "idle".to_string()
+                } else {
+                    p.current_path(now, self.no_direct).to_string()
+                };
+                PeerStatus {
+                    name: p.info.name.clone(),
+                    fqdn: p.info.fqdn.clone(),
+                    ip: p.info.ip,
+                    key: p.info.key,
+                    os: p.info.os.clone(),
+                    online: p.info.online,
+                    routes: p.info.routes.clone(),
+                    tags: p.info.tags.clone(),
+                    path,
+                    rx_bytes: p.rx_bytes,
+                    tx_bytes: p.tx_bytes,
+                    last_handshake_secs: p
+                        .last_handshake
+                        .and_then(|t| t.elapsed().ok())
+                        .map(|d| d.as_secs()),
+                }
+            })
+            .collect();
+        peers.sort_by_key(|p| p.ip);
+        s.peers = peers;
+        s.key = self.kp.public;
+        s
+    }
+}
+
+impl Peer {
+    fn send_session_ref(&self) -> Option<&Session> {
+        self.sessions
+            .iter()
+            .rev()
+            .find(|s| s.confirmed && s.created.elapsed() < SESSION_MAX_AGE)
+    }
+}
+
+/// IPv4-mapped IPv6 → IPv4, so addresses compare equal.
+pub fn canonical(a: SocketAddr) -> SocketAddr {
+    match a.ip() {
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => SocketAddr::new(IpAddr::V4(v4), a.port()),
+            None => a,
+        },
+        _ => a,
+    }
+}

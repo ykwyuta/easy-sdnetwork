@@ -1,0 +1,260 @@
+# easy-sdnetwork
+
+**Tailscale のようなメッシュ VPN を、単一バイナリ `esdn` だけで簡単に構成できるツール (Pure Rust)**
+
+離れた場所にある PC・サーバ同士を、NAT やファイアウォールの内側にあっても
+**暗号化された 1 つのプライベートネットワーク (100.64.0.0/10)** にまとめます。
+ノード同士は可能な限り **直接 (P2P) 通信** し、どうしても届かない場合だけ
+コーディネーションサーバの **リレー** を経由します。
+
+```
+                         ┌──────────── esdn control ────────────┐
+                         │ 登録・認証 / IP 割当 / MagicDNS 名      │
+                         │ ACL ポリシー → パケットフィルタ配布      │
+                         │ ネットワークマップの push              │
+                         │ リレー (DERP 相当) / STUN              │
+                         └───────▲──────────────────▲────────────┘
+                     Noise IK/TCP │                  │ Noise IK/TCP
+                                  │                  │
+ ┌── 自宅 (NAT の内側) ──┐        │                  │        ┌── 会社 (NAT の内側) ──┐
+ │ esdn up               │────────┘                  └────────│ esdn up               │
+ │ laptop  100.64.0.1    │◀═══ WireGuard 風 暗号化 UDP (直接) ═══▶│ server  100.64.0.2    │
+ └───────────────────────┘     ホールパンチングで NAT 越え       └───────────────────────┘
+                               (届かなければリレー経由に自動切替)
+```
+
+## 特長
+
+| 機能 | 内容 |
+|---|---|
+| かんたん構成 | サーバで `esdn control`、各マシンで表示された `esdn up ...` を 1 行実行するだけ |
+| 暗号化 | Noise IK (`Noise_IK_25519_ChaChaPoly_BLAKE2s`)。ノードの鍵がそのまま ID。リプレイ防止ウィンドウ、2 分ごとの再鍵交換 |
+| NAT 越え | STUN で外部アドレスを取得 → 全候補アドレスへ暗号化 ping → **CallMeMaybe** で相手にも同時に送らせて UDP ホールパンチング。最良 (最低遅延) の直接経路を自動選択 |
+| リレー | 直接届かない (対称型 NAT・UDP 遮断) 場合はサーバ経由。通信内容はエンドツーエンドで暗号化されたまま。直接経路が見つかれば自動で切替 |
+| MagicDNS | `pc2` / `pc2.esdn` でピアに届く。逆引き (PTR) 対応、それ以外は上流 DNS へ転送可 |
+| ACL | Tailscale 風のポリシーファイル (グループ・タグ・ノード名・CIDR・ポート範囲)。サーバがノードごとのパケットフィルタにコンパイルして配布。ステートフル (戻りパケットは自動許可)。ファイル保存で即時反映 |
+| 暗号鍵ルーティング | 受信パケットの送信元 IP がそのピアに許された範囲か検査 (なりすまし防止) |
+| サブネットルータ | `--advertise-routes 192.168.1.0/24` で背後の LAN を公開 (管理者承認 or autoApprovers) |
+| 2 つの動作モード | **ユーザ空間モード** (既定・管理者権限不要・Windows/macOS/Linux): SOCKS5 プロキシ・ポート転送・`--serve` によるポート公開<br>**TUN モード** (Linux・root): 本物のネットワークインターフェース `esdn0`。全アプリがそのまま 100.x に通信 |
+| 管理 | CLI (`esdn admin ...`) と管理 Web 画面 (localhost のみ) |
+
+## yy-network からの流用
+
+ユーザ空間モードの TCP/IP スタックをはじめ、データプレーンの多くは
+[yy-network](https://github.com/ykwyuta/yy-network) のエミュレーションエンジン `netsim-core` を
+そのまま依存クレートとして使っています。シミュレータの中で検証済みの実装が、ここでは本物の通信を処理します。
+
+| netsim-core | easy-sdnetwork での用途 |
+|---|---|
+| `tcp::TcpConn` (3 ウェイハンドシェイク、スライディングウィンドウ、NewReno 輻輳制御、RTO、遅延 ACK、持続タイマ、RST) | ユーザ空間 TCP/IP スタック (`agent/netstack.rs`)。SOCKS5・ポート転送・`--serve`・サブネット中継の TCP は全てこれで終端 |
+| `packet::{Ipv4Packet, TcpSegment, UdpDatagram, IcmpPacket}` とエンコーダ (チェックサム込み) | オーバーレイ上の IP パケットの生成。デコーダ (`wire.rs`) は同じ構造体へ復元 |
+| `acl::{AclRule, Acl, flow_key, reverse}` | ACL ポリシーのコンパイル先 (ノードごとのパケットフィルタ) とステートフル判定 |
+| `addr::Ipv4Cidr` | アドレス範囲・経路・ポリシーの CIDR |
+| `dns::{DnsMessage, Rr, RData}` (RFC 1035 形式、名前圧縮) | MagicDNS サーバ |
+
+## クイックスタート
+
+### 1. コーディネーションサーバ (インターネットから届く 1 台)
+
+```sh
+esdn control --listen 0.0.0.0:7443 --state esdn-control.json
+```
+
+TCP と UDP の 7443 番を開けておきます (UDP は STUN 用)。管理画面は `http://127.0.0.1:7444/` (サーバ上のローカルのみ)。
+
+### 2. 参加用の認証キーを発行
+
+```sh
+esdn admin authkey --reusable --control vpn.example.com:7443
+```
+
+```
+参加させるマシンで実行してください:
+  esdn up --control vpn.example.com:7443 --control-key Jff...Ljs= --auth-key esdnkey-e2346...
+```
+
+### 3. 各マシンで参加
+
+```sh
+esdn up --control vpn.example.com:7443 --control-key Jff...Ljs= --auth-key esdnkey-e2346...
+```
+
+2 回目以降は鍵とサーバ情報が保存されるので `esdn up` だけで再接続できます
+(保存先: `~/.config/esdn/node.json`、Windows は `%APPDATA%\esdn\node.json`)。
+
+```console
+$ esdn status
+100.64.0.2       laptop               linux    connected (userspace)
+100.64.0.1       server               windows  direct 203.0.113.7:41641, tx 1.2MB rx 48.0MB
+100.64.0.3       nas                  linux    relay
+100.64.0.4       phone-test           linux    offline
+
+$ esdn ping server
+pong from server (100.64.0.1) via relay in 24.11ms
+pong from server (100.64.0.1) via direct 203.0.113.7:41641 in 8.02ms
+pong from server (100.64.0.1) via direct 203.0.113.7:41641 in 7.85ms
+```
+
+最初はリレーで届き、ホールパンチングに成功すると直接経路に切り替わります。
+
+## 使い方
+
+### ユーザ空間モード (既定・権限不要・Windows 可)
+
+OS にインターフェースを作らず、プロセス内の TCP/IP スタック (netsim-core) で通信します。
+
+```sh
+# このノードのポートをネットワークに公開 (ピアからは http://<このノード名>/ で届く)
+esdn up --serve 80=8080 --serve 22          # 80→localhost:8080, 22→localhost:22
+
+# ピアへのポート転送 (ssh -L 相当)
+esdn up --forward 2222=server:22            # ssh -p 2222 localhost で server の 22 へ
+
+# SOCKS5 プロキシ (既定 127.0.0.1:1055)。MagicDNS 名もそのまま使える
+curl --socks5-hostname 127.0.0.1:1055 http://server/
+```
+
+SOCKS5 はオーバーレイ以外の宛先には普通に直接接続するので、ブラウザのプロキシに設定したままで使えます。
+ピアからの ping (ICMP echo) にはスタックが応答します。
+
+### TUN モード (Linux, root)
+
+```sh
+sudo esdn up --tun            # インターフェース esdn0 を作成し 100.64.0.x/10 を設定
+ping 100.64.0.1
+ssh user@100.64.0.1
+```
+
+ピアのサブネット経路も自動で `esdn0` に向けられます。
+
+### MagicDNS
+
+各ノードは `127.0.0.1:53535` で DNS に応答します (`--dns` で変更、`--dns-upstream 1.1.1.1:53` で他の名前を転送)。
+
+```sh
+nslookup -port=53535 server 127.0.0.1        # → 100.64.0.1
+nslookup -port=53535 100.64.0.1 127.0.0.1    # → server.esdn
+```
+
+ドメインは `esdn control --domain` で変更できます (既定 `esdn`)。
+
+### サブネットルータ
+
+```sh
+# 192.168.1.0/24 の LAN にいるマシンで
+esdn up --advertise-routes 192.168.1.0/24
+# サーバで承認 (ポリシーの autoApprovers に該当すれば自動承認)
+esdn admin approve <ノード名> 192.168.1.0/24
+```
+
+他のノードからは `192.168.1.x` がそのノード経由で届きます。
+ユーザ空間モードの経路ノードは TCP を実際の宛先へ中継します。
+TUN モードの経路ノードでは IP 転送 (`sysctl net.ipv4.ip_forward=1`) と、必要に応じて
+`iptables -t nat -A POSTROUTING -s 100.64.0.0/10 -o eth0 -j MASQUERADE` を設定してください。
+
+### ACL ポリシー
+
+```sh
+esdn control --policy policy.json
+```
+
+```jsonc
+{
+  "groups": { "group:admins": ["alice-laptop", "tag:ops"] },
+  "acls": [
+    { "action": "accept", "src": ["group:admins"], "dst": ["*:*"] },
+    { "action": "accept", "src": ["*"], "dst": ["tag:web:80,443"] },
+    { "action": "accept", "src": ["tag:web"], "proto": "tcp", "dst": ["tag:db:5432"] }
+  ],
+  "autoApprovers": { "routes": { "192.168.0.0/16": ["tag:router"] } }
+}
+```
+
+* セレクタ: `*` / ノード名 / `tag:xxx` / `group:xxx` / IP アドレス・CIDR。宛先は `セレクタ:ポート` (`*`, `22`, `80,443`, `8000-8099`)
+* 書かれていない通信は拒否 (暗黙の deny)。ポリシーファイルを指定しなければ全許可
+* タグは認証キー発行時に付与 (`esdn admin authkey --tag tag:web`) または `esdn admin tag <node> tag:web`
+* `//` コメントと末尾カンマが使えます。保存すると 2 秒以内に全ノードへ反映されます
+* 例: [`examples/policy.json`](examples/policy.json)
+
+### 管理コマンド
+
+| コマンド | 内容 |
+|---|---|
+| `esdn admin nodes` | ノード一覧 (オンライン状態・タグ・経路) |
+| `esdn admin authkey [--reusable] [--tag tag:x] [--expiry 24]` | 認証キー発行と参加コマンドの表示 |
+| `esdn admin authkeys` | 有効な認証キー |
+| `esdn admin delete <node>` | ノードを削除 (接続中なら切断) |
+| `esdn admin approve <node> <cidr...>` | サブネット経路の承認 |
+| `esdn admin tag <node> <tag...>` / `rename <node> <name>` | タグ / 名前の変更 |
+| `esdn status` / `esdn ping <peer>` / `esdn logout` | ノード側 |
+
+管理 Web 画面 (`http://127.0.0.1:7444/`) でもノード一覧・経路承認・削除・認証キー発行ができます。
+
+## NAT 越えの仕組み
+
+1. 各ノードは 1 つの UDP ソケット (既定 41641) で全てを送受信します。サーバの UDP ポートに STUN Binding Request を送り、
+   NAT が割り当てた外部アドレスを知ります。LAN 内アドレスと合わせて「エンドポイント」としてサーバに登録し、
+   サーバはそれを全ノードに配布します。
+2. 最初のパケットが出るとハンドシェイク (Noise IK) を **相手の全エンドポイントとリレーへ同時に** 送ります。最初に返ってきた経路でセッションが確立します。
+3. セッション上の暗号化 ping を全候補へ送り、同時にリレー経由で **CallMeMaybe** を送ります。受け取った側も同時にこちらへ ping を送るので、
+   双方の NAT に穴が開きます。pong が返った経路が「生きている直接経路」になり、遅延の最も小さいものに通信が移ります。
+4. 直接経路が 6.5 秒応答しなくなるとリレーに戻り、探索を続けます。相手が移動 (IP 変更) しても、新しいアドレスから届いた認証済みパケットを候補に加えて追従します。
+
+### NAT ラボ
+
+`scripts/nat-lab.sh` は Linux のネットワーク名前空間で「2 台のホストがそれぞれ別の NAT ルータ (iptables MASQUERADE) の内側にいる」構成を作り、
+実際にホールパンチングが成功すること (`SYMMETRIC=1` では対称型 NAT でリレーにフォールバックすること) を確認します。
+h1 は TUN モード (カーネルの `ping` / `curl`)、h2 はユーザ空間モード (netsim-core の TCP) で、両者の相互運用も確認します。CI でも毎回実行しています。
+
+```console
+$ cargo build && sudo scripts/nat-lab.sh
+== esdn ping (path discovery)
+pong from h2 (100.64.0.1) via direct 198.51.100.6:41641 in 0.56ms
+...
+== HTTP from h1 (kernel TCP) to h2 (netsim-core TCP)
+HTTP 200, 456 bytes
+OK: hole punched through both NATs
+```
+
+## ビルド
+
+```sh
+cargo build --release          # target/release/esdn (Windows では esdn.exe)
+cargo test                     # 単体テスト + 実ソケットでのエンドツーエンドテスト
+```
+
+GitHub Actions が Linux / Windows のバイナリをビルドし、NAT ラボを実行します。
+
+## 構成
+
+```
+src/
+  main.rs            CLI (control / admin / up / status / ping / logout)
+  control.rs         コーディネーションサーバ: 登録・IP 割当・ネットワークマップ・リレー・STUN・管理 API
+  web.rs admin.html  管理 Web 画面
+  policy.rs          ACL ポリシー → netsim-core AclRule へのコンパイル
+  proto.rs           制御プロトコル (JSON) とリレーフレーム
+  secure.rs          Noise IK over TCP (制御チャネル)
+  keys.rs            Curve25519 鍵
+  wire.rs            データプレーンのパケット形式、IPv4 デコーダ
+  replay.rs          リプレイ防止ウィンドウ
+  stun.rs            STUN (RFC 8489) Binding
+  agent/
+    engine.rs        セッション・経路探索 (直接/リレー)・ホールパンチング・暗号鍵ルーティング・パケットフィルタ
+    netstack.rs      ユーザ空間 TCP/IP (netsim-core の TCP)
+    socks.rs         SOCKS5 / ポート転送
+    magicdns.rs      MagicDNS (netsim-core の DNS)
+    tun.rs           TUN デバイス (Linux)
+    control_client.rs  サーバとの接続・再接続
+tests/mesh.rs        サーバ + 3 ノードのエンドツーエンドテスト (直接/リレー/MagicDNS/サブネット/ACL)
+scripts/nat-lab.sh   NAT 越えラボ
+```
+
+## 現時点の制限・注意
+
+* **セキュリティ監査は受けていません。** 暗号は実績ある `snow` (Noise) を使っていますが、プロトコル全体は独自実装です。重要な用途では WireGuard / Tailscale / Headscale を検討してください。
+* オーバーレイは IPv4 のみ (外側の UDP は IPv6 アドレスも扱えますが、エンドポイント探索は IPv4 中心)。
+* TUN モードは Linux のみ。Windows / macOS はユーザ空間モード (SOCKS5・ポート転送・`--serve`) で使います。
+* ユーザ空間モードが扱うのは TCP と ICMP echo のみ (UDP アプリの中継は未対応)。
+* 出口ノード (exit node)、ユーザアカウント / SSO 連携、鍵の有効期限、UPnP / NAT-PMP によるポート開放は未実装です。
+* リレーはコーディネーションサーバに内蔵されています (サーバは通信内容は読めませんが、誰と誰が通信しているかは分かります)。
