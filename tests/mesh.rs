@@ -26,10 +26,28 @@ async fn start_control_on(
     bind: &str,
     policy: Option<&str>,
 ) -> (Arc<ControlServer>, SocketAddr, Key) {
-    // Windows can give an ephemeral TCP port that is excluded for UDP.
+    // Windows can allocate ephemeral ports in blocks reserved for the other
+    // protocol. Try independent port numbers if the automatic pair fails.
+    let bind: SocketAddr = bind.parse().unwrap();
     let mut sockets = None;
-    for _ in 0..32 {
-        let udp = UdpSocket::bind(bind).await.unwrap();
+    for attempt in 0..32 {
+        let addr = if attempt == 0 {
+            bind
+        } else {
+            SocketAddr::new(bind.ip(), 20_000 + rand::random::<u16>() % 28_000)
+        };
+        let udp = match UdpSocket::bind(addr).await {
+            Ok(udp) => udp,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::AddrInUse
+                ) =>
+            {
+                continue;
+            }
+            Err(e) => panic!("control UDP bind: {e}"),
+        };
         match TcpListener::bind(udp.local_addr().unwrap()).await {
             Ok(tcp) => {
                 sockets = Some((tcp, udp));
