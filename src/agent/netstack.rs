@@ -7,15 +7,17 @@
 //! Windows, macOS and Linux:
 //!
 //! * inbound: answers ICMP echo, accepts TCP for `--serve` ports and for
-//!   advertised subnet routes, and proxies each connection to a real socket;
+//!   approved private endpoints and advertised subnet routes, and proxies
+//!   each connection to a real socket;
 //! * outbound: SOCKS5 / port forwards open TCP connections into the overlay.
 
+use crate::private_endpoint::is_service_ip;
 use crate::wire::{self, OVERLAY_MSS};
 use netsim_core::packet::{IcmpPacket, IpPayload, Ipv4Packet, TcpFlags, TcpSegment};
 use netsim_core::tcp::{ConnKey, TcpConn, TcpEvent, reset_for};
 use netsim_core::{Ipv4Cidr, SimTime};
 use std::collections::{HashMap, HashSet};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -34,6 +36,7 @@ pub struct StackConfig {
     /// Proxy inbound TCP whose destination lies in these routes to the real
     /// destination (subnet router).
     pub subnet_routes: Vec<Ipv4Cidr>,
+    pub private_endpoints: HashMap<SocketAddrV4, SocketAddr>,
 }
 
 /// Data from the stack to the application side of a connection.
@@ -153,6 +156,28 @@ impl Stack {
         self.netmap.borrow().as_ref().map(|m| m.me.ip)
     }
 
+    fn private_route_approved(&self, dst: Ipv4Addr) -> bool {
+        self.netmap
+            .borrow()
+            .as_ref()
+            .is_some_and(|m| m.me.routes.contains(&Ipv4Cidr::new(dst, 32)))
+    }
+
+    fn close_revoked_endpoints(&mut self) {
+        let approved = self.netmap.borrow().clone();
+        self.conns.retain(|key, conn| {
+            let addr = v4(key.0);
+            let revoked = is_service_ip(addr)
+                && approved.as_ref().is_none_or(|nm| {
+                    addr != nm.me.ip && !nm.me.routes.contains(&Ipv4Cidr::new(addr, 32))
+                });
+            if revoked {
+                let _ = conn.app.send(ToApp::Reset);
+            }
+            !revoked
+        });
+    }
+
     async fn run(mut self, mut inbound: mpsc::Receiver<Vec<u8>>, mut ev: mpsc::Receiver<Ev>) {
         let mut tick = tokio::time::interval(Duration::from_millis(10));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -160,6 +185,10 @@ impl Stack {
             tokio::select! {
                 p = inbound.recv() => match p { Some(p) => self.on_packet(&p), None => return },
                 e = ev.recv() => match e { Some(e) => self.on_event(e), None => return },
+                changed = self.netmap.changed() => {
+                    if changed.is_err() { return; }
+                    self.close_revoked_endpoints();
+                },
                 _ = tick.tick() => self.poll_all(),
             }
         }
@@ -183,8 +212,11 @@ impl Stack {
         };
         let Some(me) = self.my_ip() else { return };
         let local = p.dst == me;
-        let routed = !local && self.cfg.subnet_routes.iter().any(|r| r.contains(p.dst));
-        if !local && !routed {
+        if !local && is_service_ip(p.dst) {
+            if !self.private_route_approved(p.dst) {
+                return;
+            }
+        } else if !local && !self.cfg.subnet_routes.iter().any(|r| r.contains(p.dst)) {
             return;
         }
         match p.payload {
@@ -229,6 +261,11 @@ impl Stack {
         let me = self.my_ip();
         let target = if Some(dst) == me {
             self.cfg.serve.get(&seg.dst_port).cloned()
+        } else if is_service_ip(dst) {
+            self.cfg
+                .private_endpoints
+                .get(&SocketAddrV4::new(dst, seg.dst_port))
+                .map(SocketAddr::to_string)
         } else {
             Some(SocketAddr::new(IpAddr::V4(dst), seg.dst_port).to_string())
         };
@@ -306,6 +343,13 @@ impl Stack {
             }
             Ev::Dialed { key, syn, res } => {
                 self.dialing.remove(&key);
+                let dst = v4(key.0);
+                if is_service_ip(dst)
+                    && Some(dst) != self.my_ip()
+                    && !self.private_route_approved(dst)
+                {
+                    return;
+                }
                 match res {
                     Ok(stream) => {
                         let (tcp, synack) =

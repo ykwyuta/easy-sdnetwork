@@ -13,6 +13,7 @@
 
 use crate::keys::{Key, KeyPair};
 use crate::policy::{NodeFacts, Policy};
+use crate::private_endpoint::is_service_ip;
 use crate::proto::{self, AdminReq, ClientMsg, Frame, NetMap, PeerInfo, ServerMsg};
 use crate::{secure, stun};
 use anyhow::{Context, Result, bail};
@@ -474,12 +475,47 @@ impl ControlServer {
             .collect()
     }
 
-    fn netmaps(&self, g: &Inner) -> Vec<(Key, NetMap)> {
-        let routes: Vec<Vec<Ipv4Cidr>> =
+    fn published_routes(g: &Inner) -> Vec<Vec<Ipv4Cidr>> {
+        let mut routes: Vec<Vec<Ipv4Cidr>> =
             g.st.nodes
                 .iter()
                 .map(|n| Self::effective_routes(&g.policy, n))
                 .collect();
+        // Publish a service address only when it has a single approved owner.
+        let mut owners: HashMap<_, _> =
+            g.st.nodes
+                .iter()
+                .filter(|n| is_service_ip(n.ip))
+                .map(|n| (n.ip, None))
+                .collect();
+        for (node, routes) in g.st.nodes.iter().zip(&routes) {
+            for route in routes
+                .iter()
+                .filter(|r| r.prefix == 32 && is_service_ip(r.addr))
+            {
+                owners
+                    .entry(route.addr)
+                    .and_modify(|owner| {
+                        if *owner != Some(node.key) {
+                            *owner = None;
+                        }
+                    })
+                    .or_insert(Some(node.key));
+            }
+        }
+        for (node, routes) in g.st.nodes.iter().zip(&mut routes) {
+            routes.retain(|route| {
+                route.prefix != 32
+                    || owners
+                        .get(&route.addr)
+                        .is_none_or(|owner| *owner == Some(node.key))
+            });
+        }
+        routes
+    }
+
+    fn netmaps(&self, g: &Inner) -> Vec<(Key, NetMap)> {
+        let routes = Self::published_routes(g);
         let facts: Vec<NodeFacts> =
             g.st.nodes
                 .iter()
@@ -592,19 +628,19 @@ impl ControlServer {
                 "policy": g.policy_text.clone().unwrap_or_else(|| serde_json::to_string_pretty(&Policy::allow_all()).unwrap()),
             }),
             AdminReq::Nodes => {
-                let policy = g.policy.clone();
                 let v: Vec<Value> = g
                     .st
                     .nodes
                     .iter()
-                    .map(|n| {
+                    .zip(Self::published_routes(&g))
+                    .map(|(n, routes)| {
                         json!({
                             "name": n.name, "ip": n.ip.to_string(), "key": n.key.to_string(), "hostname": n.hostname,
                             "os": n.os, "tags": n.tags, "online": g.conns.contains_key(&n.key),
                             "last_seen": n.last_seen, "created": n.created,
                             "endpoints": n.endpoints.iter().map(|e| e.to_string()).collect::<Vec<_>>(),
                             "advertised_routes": n.advertised_routes.iter().map(|r| r.to_string()).collect::<Vec<_>>(),
-                            "routes": Self::effective_routes(&policy, n).iter().map(|r| r.to_string()).collect::<Vec<_>>(),
+                            "routes": routes.iter().map(|r| r.to_string()).collect::<Vec<_>>(),
                         })
                     })
                     .collect();
@@ -743,6 +779,7 @@ fn alloc_ip(prefix: &Ipv4Cidr, nodes: &[NodeRec]) -> Option<Ipv4Addr> {
         .map(|i| Ipv4Addr::from(base + i as u32))
         .find(|ip| {
             *ip != reserved
+                && !is_service_ip(*ip)
                 && ip.octets()[3] != 0
                 && ip.octets()[3] != 255
                 && !nodes.iter().any(|n| n.ip == *ip)

@@ -6,6 +6,7 @@
 //! destination, from the server it is the source).
 
 use crate::keys::Key;
+use crate::private_endpoint::route_matches;
 use netsim_core::Ipv4Cidr;
 use netsim_core::acl::AclRule;
 use serde::{Deserialize, Serialize};
@@ -65,6 +66,10 @@ pub struct PeerInfo {
 }
 
 impl PeerInfo {
+    pub(crate) fn allows_ip(&self, ip: Ipv4Addr) -> bool {
+        self.ip == ip || self.routes.iter().any(|route| route_matches(route, ip))
+    }
+
     /// Destinations reachable through this node (its own /32 + routes).
     pub fn allowed_ips(&self) -> Vec<Ipv4Cidr> {
         let mut v = vec![Ipv4Cidr::new(self.ip, 32)];

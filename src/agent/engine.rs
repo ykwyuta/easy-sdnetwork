@@ -400,7 +400,7 @@ impl Engine {
     fn route(&self, dst: Ipv4Addr) -> Option<Key> {
         self.routes
             .iter()
-            .find(|(c, _)| c.contains(dst))
+            .find(|(c, _)| crate::private_endpoint::route_matches(c, dst))
             .map(|(_, k)| *k)
     }
 
@@ -796,7 +796,7 @@ impl Engine {
         };
         let peer = &self.peers[&from];
         // cryptokey routing: the source must be one the peer may use
-        if !peer.info.allowed_ips().iter().any(|c| c.contains(src)) {
+        if !peer.info.allows_ip(src) {
             debug!("{} からの送信元 {src} は許可されていません", peer.info.name);
             return;
         }
