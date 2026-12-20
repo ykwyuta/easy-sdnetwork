@@ -345,7 +345,7 @@ pub async fn start(cfg: AgentConfig) -> Result<Agent> {
     let (dev_in_tx, dev_in_rx) = mpsc::channel::<Vec<u8>>(4096); // engine → device
     let (dev_out_tx, dev_out_rx) = mpsc::channel::<Vec<u8>>(4096); // device → engine
     let (cmd_tx, cmd_rx) = mpsc::channel(64);
-    let (nm_tx, nm_rx) = watch::channel(None);
+    let (nm_tx, mut nm_rx) = watch::channel(None);
     let mut tasks = Vec::new();
 
     let mut socks_addr = None;
@@ -502,10 +502,22 @@ pub async fn start(cfg: AgentConfig) -> Result<Agent> {
         tasks,
         portmap: None,
     };
-    match tokio::time::timeout(Duration::from_secs(15), first_rx).await {
-        Ok(Ok(Ok(()))) => info!("ネットワークに参加しました"),
-        Ok(Ok(Err(m))) => bail!("{m}"),
-        Ok(Err(_)) => bail!("コントロールクライアントが停止しました"),
+    let registration = async {
+        first_rx
+            .await
+            .context("コントロールクライアントが停止しました")?
+            .map_err(anyhow::Error::msg)?;
+        nm_rx
+            .wait_for(Option::is_some)
+            .await
+            .context("初回ネットワークマップを反映できません")?;
+        anyhow::Ok(())
+    };
+    match tokio::time::timeout(Duration::from_secs(15), registration).await {
+        Ok(result) => {
+            result?;
+            info!("ネットワークに参加しました");
+        }
         Err(_) if cfg.require_registration => bail!("新しいノード鍵の登録がタイムアウトしました"),
         Err(_) => warn!("コントロールサーバに接続できていません (バックグラウンドで再試行します)"),
     }
