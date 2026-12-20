@@ -19,12 +19,12 @@ use crate::keys::{Key, KeyPair};
 use crate::proto::{NetMap, PeerInfo, PeerStatus, Status};
 use crate::replay::ReplayWindow;
 use crate::stun;
-use crate::wire::{self, Inner, Outer};
+use crate::wire::{self, FlowKey, Inner, Outer};
 use netsim_core::Ipv4Cidr;
-use netsim_core::acl::{Acl, FlowKey, flow_key, reverse};
+use netsim_core::acl::Acl;
 use snow::StatelessTransportState;
 use std::collections::{HashMap, VecDeque};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::net::UdpSocket;
@@ -76,6 +76,7 @@ pub enum Cmd {
         target: String,
         reply: oneshot::Sender<Result<PingResult, String>>,
     },
+    MappedEndpoint(Option<SocketAddr>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -238,18 +239,27 @@ pub struct Engine {
     routes: Vec<(Ipv4Cidr, Key)>,
     by_idx: HashMap<u32, Key>,
     filter: Acl,
+    filter6: Vec<crate::policy::Acl6Rule>,
     my_ip: Option<Ipv4Addr>,
-    conntrack: HashMap<FlowKey, Instant>,
+    my_ip6: Option<Ipv6Addr>,
+    prefix: Ipv4Cidr,
+    requested_exit: Option<String>,
+    exit: Option<Key>,
+    conntrack: HashMap<(Key, FlowKey), Instant>,
     pings: HashMap<u64, PendingPing>,
     // endpoint discovery
-    control_addr: Option<SocketAddr>,
-    stun_tx: Option<(stun::TxId, Instant)>,
-    stun_seen: Option<SocketAddr>,
-    stun_ok_at: Option<Instant>,
-    local_ep: Option<SocketAddr>,
+    probes: Vec<StunProbe>,
+    local_eps: Vec<SocketAddr>,
+    mapped_endpoint: Option<SocketAddr>,
     extra_endpoints: Vec<SocketAddr>,
     endpoints: Vec<SocketAddr>,
     last_gc: Instant,
+}
+
+struct StunProbe {
+    server: SocketAddr,
+    pending: Option<(stun::TxId, Instant)>,
+    observed: Option<(SocketAddr, Instant)>,
 }
 
 fn unix_nanos() -> u64 {
@@ -275,9 +285,27 @@ impl Engine {
         io: &EngineIo,
         shared: Arc<Shared>,
         no_direct: bool,
-        control_addr: Option<SocketAddr>,
+        control_addrs: Vec<SocketAddr>,
         extra_endpoints: Vec<SocketAddr>,
+        requested_exit: Option<String>,
     ) -> Engine {
+        let local = io.udp.local_addr().ok();
+        let probes = [true, false]
+            .into_iter()
+            .filter_map(|v4| {
+                if !v4 && !local.is_some_and(|addr| addr.is_ipv6()) {
+                    return None;
+                }
+                control_addrs
+                    .iter()
+                    .find(|addr| addr.is_ipv4() == v4)
+                    .map(|&server| StunProbe {
+                        server,
+                        pending: None,
+                        observed: None,
+                    })
+            })
+            .collect();
         Engine {
             kp,
             udp: io.udp.clone(),
@@ -294,13 +322,16 @@ impl Engine {
                 rules: vec![],
             },
             my_ip: None,
+            my_ip6: None,
+            filter6: vec![],
+            prefix: Ipv4Cidr::new(Ipv4Addr::UNSPECIFIED, 0),
+            requested_exit,
+            exit: None,
             conntrack: HashMap::new(),
             pings: HashMap::new(),
-            control_addr,
-            stun_tx: None,
-            stun_seen: None,
-            stun_ok_at: None,
-            local_ep: None,
+            probes,
+            local_eps: Vec::new(),
+            mapped_endpoint: None,
             extra_endpoints,
             endpoints: vec![],
             last_gc: Instant::now(),
@@ -347,10 +378,32 @@ impl Engine {
                     match c {
                         Some(Cmd::Status(tx)) => { let _ = tx.send(self.status()); }
                         Some(Cmd::Ping { target, reply }) => self.cmd_ping(&target, reply),
+                        Some(Cmd::MappedEndpoint(endpoint)) => {
+                            self.mapped_endpoint = endpoint;
+                            self.update_endpoints();
+                        }
                         None => return,
                     }
                 }
-                _ = tick.tick() => self.on_tick(),
+                _ = tick.tick() => {
+                    let now = crate::control::now_secs();
+                    let map = self.netmap_tx.borrow().clone();
+                    if let Some(map) = map {
+                        if map.me.expired(now) {
+                            self.shared.set(|s| {
+                                s.connected = false;
+                                s.message = Some("ノード鍵が期限切れです".into());
+                            });
+                            return;
+                        }
+                        if map.peers.iter().any(|p| p.expired(now)) {
+                            let mut map = (*map).clone();
+                            map.peers.retain(|p| !p.expired(now));
+                            self.apply_netmap(map);
+                        }
+                    }
+                    self.on_tick();
+                }
             }
         }
     }
@@ -362,6 +415,8 @@ impl Engine {
             info!("自ノード: {} ({})", nm.me.fqdn, nm.me.ip);
         }
         self.my_ip = Some(nm.me.ip);
+        self.my_ip6 = nm.me.ip6;
+        self.prefix = nm.prefix;
         let keep: Vec<Key> = nm.peers.iter().map(|p| p.key).collect();
         self.peers.retain(|k, p| {
             let k2 = keep.contains(k);
@@ -388,20 +443,42 @@ impl Engine {
         routes.sort_by_key(|r| std::cmp::Reverse(r.0.prefix));
         self.routes = routes;
         self.filter.rules = nm.packet_filter.clone();
+        self.filter6 = nm.packet_filter6.clone();
+        let exit = self
+            .requested_exit
+            .as_ref()
+            .and_then(|target| nm.peers.iter().find(|p| p.exit && p.matches(target)));
+        self.exit = exit.map(|p| p.key);
         self.shared.set(|s| {
             s.name = nm.me.name.clone();
             s.fqdn = nm.me.fqdn.clone();
             s.ip = Some(nm.me.ip);
+            s.ip6 = nm.me.ip6;
+            s.exit_node = exit.map(|p| p.name.clone());
+            s.key_expires = nm.me.key_expires;
             s.pending_routes = nm.pending_routes.clone();
         });
         self.netmap_tx.send_replace(Some(Arc::new(nm)));
     }
 
-    fn route(&self, dst: Ipv4Addr) -> Option<Key> {
-        self.routes
-            .iter()
-            .find(|(c, _)| crate::private_endpoint::route_matches(c, dst))
-            .map(|(_, k)| *k)
+    fn route(&self, dst: IpAddr) -> Option<Key> {
+        let direct = match dst {
+            IpAddr::V4(dst) => self
+                .routes
+                .iter()
+                .find(|(c, _)| crate::private_endpoint::route_matches(c, dst))
+                .map(|(_, k)| *k),
+            IpAddr::V6(dst) => self
+                .peers
+                .values()
+                .find(|p| p.info.ip6 == Some(dst))
+                .map(|p| p.info.key),
+        };
+        direct.or_else(|| {
+            crate::ipv6::exit_destination(dst, self.prefix)
+                .then_some(self.exit)
+                .flatten()
+        })
     }
 
     // ------------------------------------------------------------------ send
@@ -409,7 +486,11 @@ impl Engine {
     fn send_raw(&self, to: &Key, path: Path, data: &[u8]) {
         match path {
             Path::Direct(a) => {
-                if let Err(e) = self.udp.try_send_to(data, a) {
+                let addr = self
+                    .udp
+                    .local_addr()
+                    .map_or(a, |local| crate::underlay::destination(local, a));
+                if let Err(e) = self.udp.try_send_to(data, addr) {
                     trace!("UDP 送信失敗 {a}: {e}");
                 }
             }
@@ -791,42 +872,49 @@ impl Engine {
     }
 
     fn on_inbound(&mut self, from: Key, pkt: Vec<u8>) {
-        let Some((src, dst)) = wire::ipv4_addrs(&pkt) else {
+        let Some(p) = wire::decode_ip(&pkt) else {
             return;
         };
+        let (src, dst) = (p.src, p.dst);
         let peer = &self.peers[&from];
+        let flow = p.flow_key();
+        let reply = flow.is_some_and(|(proto, src, dst)| {
+            self.conntrack.contains_key(&(from, (proto, dst, src)))
+        });
         // cryptokey routing: the source must be one the peer may use
-        if !peer.info.allows_ip(src) {
+        let source_allowed = match src {
+            IpAddr::V4(ip) => peer.info.allows_ip(ip),
+            IpAddr::V6(ip) => peer.info.ip6 == Some(ip),
+        };
+        let exit_reply =
+            self.exit == Some(from) && reply && crate::ipv6::exit_destination(src, self.prefix);
+        if !source_allowed && !exit_reply {
             debug!("{} からの送信元 {src} は許可されていません", peer.info.name);
             return;
         }
-        let Some(p) = wire::decode_ipv4(&pkt) else {
-            return;
-        };
-        let ok = match flow_key(&p) {
-            Some(k) if self.conntrack.contains_key(&reverse(k)) => true,
-            _ => {
-                let (ok, rule) = self.filter.evaluate(&p);
-                if !ok {
-                    debug!("ACL で拒否: {src} → {dst} ({rule})");
+        let ok = reply
+            || match src {
+                IpAddr::V4(_) => {
+                    wire::decode_ipv4(&pkt).is_some_and(|p| self.filter.evaluate(&p).0)
                 }
-                ok
-            }
-        };
+                IpAddr::V6(_) => self.filter6.iter().any(|r| r.matches(&p)),
+            };
         if ok {
-            if let Some(k) = flow_key(&p) {
+            if let Some(k) = flow {
                 // remember allowed inbound flows too so our replies pass
-                self.conntrack.insert(k, Instant::now());
+                self.conntrack.insert((from, k), Instant::now());
             }
             let _ = self.dev_tx.try_send(pkt);
+        } else {
+            debug!("ACL で拒否: {src} → {dst}");
         }
     }
 
     fn on_outbound(&mut self, pkt: Vec<u8>) {
-        let Some((_, dst)) = wire::ipv4_addrs(&pkt) else {
+        let Some((_, dst)) = wire::ip_addrs(&pkt) else {
             return;
         };
-        if Some(dst) == self.my_ip {
+        if self.my_ip.map(IpAddr::V4) == Some(dst) || self.my_ip6.map(IpAddr::V6) == Some(dst) {
             let _ = self.dev_tx.try_send(pkt);
             return;
         }
@@ -834,10 +922,10 @@ impl Engine {
             trace!("{dst} への経路がありません");
             return;
         };
-        if let Some(p) = wire::decode_ipv4(&pkt)
-            && let Some(k) = flow_key(&p)
+        if let Some(p) = wire::decode_ip(&pkt)
+            && let Some(k) = p.flow_key()
         {
-            self.conntrack.insert(k, Instant::now());
+            self.conntrack.insert((key, k), Instant::now());
         }
         self.send_ip(key, pkt);
     }
@@ -938,17 +1026,9 @@ impl Engine {
     }
 
     fn resolve_peer(&self, t: &str) -> Option<Key> {
-        let t = t.trim().trim_end_matches('.');
-        if let Ok(ip) = t.parse::<Ipv4Addr>() {
-            return self
-                .peers
-                .values()
-                .find(|p| p.info.ip == ip)
-                .map(|p| p.info.key);
-        }
         self.peers
             .values()
-            .find(|p| p.info.name.eq_ignore_ascii_case(t) || p.info.fqdn.eq_ignore_ascii_case(t))
+            .find(|p| p.info.matches(t))
             .map(|p| p.info.key)
     }
 
@@ -958,33 +1038,45 @@ impl Engine {
         let Ok(la) = self.udp.local_addr() else {
             return;
         };
-        let ip = if la.ip().is_unspecified() {
-            let target = self
-                .control_addr
-                .unwrap_or_else(|| SocketAddr::from(([192, 0, 2, 1], 9)));
-            let probe = std::net::UdpSocket::bind(if target.is_ipv4() {
-                "0.0.0.0:0"
-            } else {
-                "[::]:0"
-            })
-            .and_then(|s| s.connect(target).and_then(|_| s.local_addr()));
-            match probe {
-                Ok(a) => a.ip(),
-                Err(_) => return,
+        self.local_eps = if la.ip().is_unspecified() {
+            let mut targets: Vec<_> = self.probes.iter().map(|p| p.server).collect();
+            if !targets.iter().any(SocketAddr::is_ipv4) {
+                targets.push(SocketAddr::from(([192, 0, 2, 1], 9)));
             }
+            if la.is_ipv6() && !targets.iter().any(SocketAddr::is_ipv6) {
+                targets.push("[2001:db8::1]:9".parse().unwrap());
+            }
+            targets
+                .into_iter()
+                .filter_map(|target| {
+                    let probe = std::net::UdpSocket::bind(if target.is_ipv4() {
+                        "0.0.0.0:0"
+                    } else {
+                        "[::]:0"
+                    })
+                    .ok()?;
+                    probe.connect(target).ok()?;
+                    let addr = probe.local_addr().ok()?;
+                    Some(canonical(SocketAddr::new(addr.ip(), la.port())))
+                })
+                .collect()
         } else {
-            la.ip()
+            vec![canonical(la)]
         };
-        self.local_ep = Some(canonical(SocketAddr::new(ip, la.port())));
         self.update_endpoints();
     }
 
     fn update_endpoints(&mut self) {
         let mut v = Vec::new();
         for e in self
-            .local_ep
+            .local_eps
             .iter()
-            .chain(self.stun_seen.iter())
+            .chain(
+                self.probes
+                    .iter()
+                    .filter_map(|p| p.observed.as_ref().map(|(addr, _)| addr)),
+            )
+            .chain(self.mapped_endpoint.iter())
             .chain(self.extra_endpoints.iter())
         {
             if !v.contains(e) {
@@ -999,40 +1091,54 @@ impl Engine {
         }
     }
 
-    fn on_stun(&mut self, data: &[u8], _from: SocketAddr) {
+    fn on_stun(&mut self, data: &[u8], from: SocketAddr) {
         let Some((tx, addr)) = stun::parse_response(data) else {
             return;
         };
-        if self.stun_tx.map(|t| t.0) != Some(tx) {
+        let Some(probe) = self
+            .probes
+            .iter_mut()
+            .find(|p| p.server == from && p.pending.is_some_and(|(pending, _)| pending == tx))
+        else {
             return;
-        }
-        self.stun_tx = None;
-        self.stun_ok_at = Some(Instant::now());
+        };
+        probe.pending = None;
         let addr = canonical(addr);
-        if self.stun_seen != Some(addr) {
+        let changed = probe.observed.is_none_or(|(old, _)| old != addr);
+        probe.observed = Some((addr, Instant::now()));
+        if changed {
             debug!("STUN: 外部から見たアドレス {addr}");
-            self.stun_seen = Some(addr);
             self.update_endpoints();
         }
     }
 
     fn stun_tick(&mut self, now: Instant) {
-        let Some(ca) = self.control_addr else { return };
-        let due = match (self.stun_ok_at, self.stun_tx) {
-            (_, Some((_, sent))) => now.duration_since(sent) > Duration::from_secs(2),
-            (Some(ok), None) => now.duration_since(ok) > Duration::from_secs(30),
-            (None, None) => true,
+        let Ok(local) = self.udp.local_addr() else {
+            return;
         };
-        if due {
-            let tx: stun::TxId = rand::random();
-            self.stun_tx = Some((tx, now));
-            let _ = self.udp.try_send_to(&stun::request(&tx), ca);
-            if self
-                .stun_ok_at
-                .is_none_or(|t| now.duration_since(t) > Duration::from_secs(60))
-            {
-                self.refresh_local_endpoint();
+        let mut refresh = false;
+        for probe in &mut self.probes {
+            let due = match (probe.observed, probe.pending) {
+                (_, Some((_, sent))) => now.duration_since(sent) > Duration::from_secs(2),
+                (Some((_, last)), None) => now.duration_since(last) > Duration::from_secs(30),
+                (None, None) => true,
+            };
+            if due {
+                refresh = true;
+                if probe
+                    .observed
+                    .is_some_and(|(_, last)| now.duration_since(last) > Duration::from_secs(90))
+                {
+                    probe.observed = None;
+                }
+                let tx: stun::TxId = rand::random();
+                probe.pending = Some((tx, now));
+                let addr = crate::underlay::destination(local, probe.server);
+                let _ = self.udp.try_send_to(&stun::request(&tx), addr);
             }
+        }
+        if refresh {
+            self.refresh_local_endpoint();
         }
     }
 
@@ -1121,6 +1227,8 @@ impl Engine {
                     name: p.info.name.clone(),
                     fqdn: p.info.fqdn.clone(),
                     ip: p.info.ip,
+                    ip6: p.info.ip6,
+                    exit: p.info.exit,
                     key: p.info.key,
                     os: p.info.os.clone(),
                     online: p.info.online,

@@ -19,7 +19,7 @@ use netsim_core::packet::{
     IcmpPacket, IpFragment, IpPayload, Ipv4Packet, PROTO_ICMP, PROTO_TCP, PROTO_UDP, TcpFlags,
     TcpSegment, UdpDatagram,
 };
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 pub const T_INIT: u8 = 0x81;
 pub const T_RESP: u8 = 0x82;
@@ -178,6 +178,134 @@ pub fn ipv4_addrs(b: &[u8]) -> Option<(Ipv4Addr, Ipv4Addr)> {
         Ipv4Addr::new(b[12], b[13], b[14], b[15]),
         Ipv4Addr::new(b[16], b[17], b[18], b[19]),
     ))
+}
+
+pub fn ip_addrs(b: &[u8]) -> Option<(IpAddr, IpAddr)> {
+    if b.first()? >> 4 == 6 && b.len() >= 40 {
+        let src = Ipv6Addr::from(<[u8; 16]>::try_from(&b[8..24]).ok()?);
+        let dst = Ipv6Addr::from(<[u8; 16]>::try_from(&b[24..40]).ok()?);
+        Some((src.into(), dst.into()))
+    } else {
+        let (src, dst) = ipv4_addrs(b)?;
+        Some((src.into(), dst.into()))
+    }
+}
+
+pub struct IpPacket {
+    pub src: IpAddr,
+    pub dst: IpAddr,
+    pub payload: IpPayload,
+}
+
+pub(crate) type FlowKey = (u8, SocketAddr, SocketAddr);
+
+impl IpPacket {
+    pub(crate) fn flow_key(&self) -> Option<FlowKey> {
+        let (src, dst) = match &self.payload {
+            IpPayload::Tcp(t) => (t.src_port, t.dst_port),
+            IpPayload::Udp(u) => (u.src_port, u.dst_port),
+            IpPayload::Icmp(IcmpPacket::EchoRequest { id, .. }) => (*id, 0),
+            IpPayload::Icmp(IcmpPacket::EchoReply { id, .. }) => (0, *id),
+            _ => return None,
+        };
+        Some((
+            self.payload.proto(),
+            SocketAddr::new(self.src, src),
+            SocketAddr::new(self.dst, dst),
+        ))
+    }
+}
+
+pub fn decode_ip(b: &[u8]) -> Option<IpPacket> {
+    let (src, dst) = ip_addrs(b)?;
+    let payload = if src.is_ipv4() {
+        decode_ipv4(b)?.payload
+    } else {
+        let len = usize::from(u16::from_be_bytes([b[4], b[5]]));
+        let body = b.get(40..40 + len)?;
+        match (b[6], body.first().copied(), body.get(1).copied()) {
+            (58, Some(kind @ (128 | 129)), Some(0)) if body.len() >= 8 => {
+                let id = u16::from_be_bytes([body[4], body[5]]);
+                let seq = u16::from_be_bytes([body[6], body[7]]);
+                let data = body[8..].to_vec();
+                IpPayload::Icmp(if kind == 128 {
+                    IcmpPacket::EchoRequest { id, seq, data }
+                } else {
+                    IcmpPacket::EchoReply { id, seq, data }
+                })
+            }
+            (proto, _, _) => decode_l4(proto, body).unwrap_or(IpPayload::Raw {
+                proto,
+                data: body.to_vec(),
+            }),
+        }
+    };
+    Some(IpPacket { src, dst, payload })
+}
+
+pub fn encode_ip(p: IpPacket, id: u16) -> Option<Vec<u8>> {
+    match (p.src, p.dst) {
+        (IpAddr::V4(src), IpAddr::V4(dst)) => {
+            let mut v4 = Ipv4Packet::new(src, dst, p.payload);
+            v4.id = id;
+            v4.df = true;
+            Some(v4.encode())
+        }
+        (IpAddr::V6(src), IpAddr::V6(dst)) => encode_ipv6(src, dst, p.payload),
+        _ => None,
+    }
+}
+
+fn encode_ipv6(src: Ipv6Addr, dst: Ipv6Addr, payload: IpPayload) -> Option<Vec<u8>> {
+    let zero = Ipv4Addr::UNSPECIFIED;
+    let (proto, checksum_at, mut body) = match payload {
+        IpPayload::Tcp(t) => (PROTO_TCP, 16, t.encode(zero, zero)),
+        IpPayload::Udp(u) => (PROTO_UDP, 6, u.encode(zero, zero)),
+        IpPayload::Icmp(IcmpPacket::EchoRequest { id, seq, data }) => {
+            (58, 2, icmp6_echo(128, id, seq, data))
+        }
+        IpPayload::Icmp(IcmpPacket::EchoReply { id, seq, data }) => {
+            (58, 2, icmp6_echo(129, id, seq, data))
+        }
+        _ => return None,
+    };
+    let len = u16::try_from(body.len()).ok()?;
+    body[checksum_at..checksum_at + 2].fill(0);
+    let src = src.octets();
+    let dst = dst.octets();
+    let pseudo = [0, 0, (len >> 8) as u8, len as u8, 0, 0, 0, proto];
+    let mut sum = 0u32;
+    for part in [&src[..], &dst[..], &pseudo[..], &body] {
+        for bytes in part.chunks(2) {
+            sum += u32::from(u16::from_be_bytes([bytes[0], *bytes.get(1).unwrap_or(&0)]));
+        }
+    }
+    while sum > 0xffff {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    let checksum = !(sum as u16);
+    let checksum = if checksum == 0 && proto == PROTO_UDP {
+        0xffff
+    } else {
+        checksum
+    };
+    body[checksum_at..checksum_at + 2].copy_from_slice(&checksum.to_be_bytes());
+    let mut out = Vec::with_capacity(40 + body.len());
+    out.extend_from_slice(&[0x60, 0, 0, 0]);
+    out.extend_from_slice(&len.to_be_bytes());
+    out.extend_from_slice(&[proto, 64]);
+    out.extend_from_slice(&src);
+    out.extend_from_slice(&dst);
+    out.extend(body);
+    Some(out)
+}
+
+fn icmp6_echo(kind: u8, id: u16, seq: u16, data: Vec<u8>) -> Vec<u8> {
+    let mut bytes = vec![kind, 0, 0, 0];
+    bytes.extend(id.to_be_bytes());
+    bytes.extend(seq.to_be_bytes());
+    bytes.extend(data);
+    bytes
 }
 
 /// Decode IPv4 bytes into netsim-core's structured packet.

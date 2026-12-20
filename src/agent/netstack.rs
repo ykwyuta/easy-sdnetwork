@@ -11,13 +11,14 @@
 //!   each connection to a real socket;
 //! * outbound: SOCKS5 / port forwards open TCP connections into the overlay.
 
+use super::udp;
 use crate::private_endpoint::is_service_ip;
 use crate::wire::{self, OVERLAY_MSS};
-use netsim_core::packet::{IcmpPacket, IpPayload, Ipv4Packet, TcpFlags, TcpSegment};
+use netsim_core::SimTime;
+use netsim_core::packet::{IcmpPacket, IpPayload, TcpFlags, TcpSegment, UdpDatagram};
 use netsim_core::tcp::{ConnKey, TcpConn, TcpEvent, reset_for};
-use netsim_core::{Ipv4Cidr, SimTime};
 use std::collections::{HashMap, HashSet};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::net::{IpAddr, SocketAddr, SocketAddrV4};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -33,10 +34,9 @@ const SEND_BUDGET: usize = 512 * 1024;
 pub struct StackConfig {
     /// overlay port → local target ("127.0.0.1:8000")
     pub serve: HashMap<u16, String>,
-    /// Proxy inbound TCP whose destination lies in these routes to the real
-    /// destination (subnet router).
-    pub subnet_routes: Vec<Ipv4Cidr>,
+    pub serve_udp: HashMap<u16, String>,
     pub private_endpoints: HashMap<SocketAddrV4, SocketAddr>,
+    pub exit_node: Option<String>,
 }
 
 /// Data from the stack to the application side of a connection.
@@ -49,7 +49,7 @@ pub enum ToApp {
 
 enum Ev {
     Connect {
-        dst: Ipv4Addr,
+        dst: IpAddr,
         port: u16,
         reply: oneshot::Sender<Result<AppConn, String>>,
     },
@@ -61,6 +61,58 @@ enum Ev {
         syn: TcpSegment,
         res: std::io::Result<TcpStream>,
     },
+    OpenUdp {
+        remote: SocketAddr,
+        reply: oneshot::Sender<Option<UdpConn>>,
+    },
+    SendUdp {
+        port: u16,
+        id: u64,
+        data: Vec<u8>,
+    },
+    UdpReply {
+        key: udp::Tuple,
+        id: u64,
+        data: Vec<u8>,
+    },
+    CloseRelay {
+        key: udp::Tuple,
+        id: u64,
+    },
+}
+
+pub(crate) struct UdpConn {
+    port: u16,
+    id: u64,
+    pub recv: mpsc::Receiver<Vec<u8>>,
+    ev: mpsc::Sender<Ev>,
+}
+
+impl UdpConn {
+    pub(crate) async fn send(&self, data: Vec<u8>) -> bool {
+        data.len() <= udp::MAX_PAYLOAD
+            && self
+                .ev
+                .send(Ev::SendUdp {
+                    port: self.port,
+                    id: self.id,
+                    data,
+                })
+                .await
+                .is_ok()
+    }
+}
+
+struct ClientUdp {
+    id: u64,
+    local: IpAddr,
+    remote: SocketAddr,
+    reply: mpsc::Sender<Vec<u8>>,
+}
+
+struct RelayUdp {
+    id: u64,
+    input: mpsc::Sender<Vec<u8>>,
 }
 
 /// Application side of an overlay TCP connection.
@@ -84,11 +136,17 @@ struct Conn {
 #[derive(Clone)]
 pub struct Netstack {
     ev: mpsc::Sender<Ev>,
+    pub(crate) exit_node: Option<String>,
 }
 
 impl Netstack {
+    pub(crate) async fn open_udp(&self, remote: SocketAddr) -> Option<UdpConn> {
+        let (tx, rx) = oneshot::channel();
+        self.ev.send(Ev::OpenUdp { remote, reply: tx }).await.ok()?;
+        rx.await.ok()?
+    }
     /// Open a TCP connection into the overlay.
-    pub async fn connect(&self, dst: Ipv4Addr, port: u16) -> Result<AppConn, String> {
+    pub async fn connect(&self, dst: IpAddr, port: u16) -> Result<AppConn, String> {
         let (tx, rx) = oneshot::channel();
         self.ev
             .send(Ev::Connect {
@@ -115,6 +173,7 @@ pub fn start(
     outbound: mpsc::Sender<Vec<u8>>,
 ) -> Netstack {
     let (ev_tx, ev_rx) = mpsc::channel(4096);
+    let exit_node = cfg.exit_node.clone();
     let st = Stack {
         cfg,
         netmap,
@@ -122,11 +181,17 @@ pub fn start(
         ev_tx: ev_tx.clone(),
         conns: HashMap::new(),
         dialing: HashSet::new(),
+        udp_clients: HashMap::new(),
+        udp_relays: HashMap::new(),
+        next_udp_flow: 0,
         start: Instant::now(),
         ip_id: 0,
     };
     tokio::spawn(st.run(inbound, ev_rx));
-    Netstack { ev: ev_tx }
+    Netstack {
+        ev: ev_tx,
+        exit_node,
+    }
 }
 
 struct Stack {
@@ -136,14 +201,37 @@ struct Stack {
     ev_tx: mpsc::Sender<Ev>,
     conns: HashMap<ConnKey, Conn>,
     dialing: HashSet<ConnKey>,
+    udp_clients: HashMap<u16, ClientUdp>,
+    udp_relays: HashMap<udp::Tuple, RelayUdp>,
+    next_udp_flow: u64,
     start: Instant,
     ip_id: u16,
 }
 
-fn v4(ip: IpAddr) -> Ipv4Addr {
-    match ip {
-        IpAddr::V4(a) => a,
-        IpAddr::V6(_) => Ipv4Addr::UNSPECIFIED,
+fn local_address(map: Option<&crate::proto::NetMap>, addr: IpAddr) -> bool {
+    map.is_some_and(|m| {
+        Some(addr) == Some(m.me.ip.into()) || Some(addr) == m.me.ip6.map(IpAddr::V6)
+    })
+}
+
+fn routed_address(map: Option<&crate::proto::NetMap>, addr: IpAddr) -> bool {
+    map.is_some_and(|m| {
+        let subnet = if let IpAddr::V4(v4) = addr {
+            m.me.routes
+                .iter()
+                .any(|route| crate::private_endpoint::route_matches(route, v4))
+        } else {
+            false
+        };
+        subnet || (m.me.exit && crate::ipv6::exit_destination(addr, m.prefix))
+    })
+}
+
+fn tcp_mss(addr: IpAddr) -> usize {
+    if addr.is_ipv6() {
+        OVERLAY_MSS - 20
+    } else {
+        OVERLAY_MSS
     }
 }
 
@@ -152,25 +240,20 @@ impl Stack {
         self.start.elapsed().as_micros() as SimTime
     }
 
-    fn my_ip(&self) -> Option<Ipv4Addr> {
-        self.netmap.borrow().as_ref().map(|m| m.me.ip)
-    }
-
-    fn private_route_approved(&self, dst: Ipv4Addr) -> bool {
-        self.netmap
-            .borrow()
-            .as_ref()
-            .is_some_and(|m| m.me.routes.contains(&Ipv4Cidr::new(dst, 32)))
+    fn my_ip(&self, family: IpAddr) -> Option<IpAddr> {
+        let map = self.netmap.borrow();
+        let me = &map.as_ref()?.me;
+        match family {
+            IpAddr::V4(_) => Some(me.ip.into()),
+            IpAddr::V6(_) => me.ip6.map(IpAddr::V6),
+        }
     }
 
     fn close_revoked_endpoints(&mut self) {
         let approved = self.netmap.borrow().clone();
         self.conns.retain(|key, conn| {
-            let addr = v4(key.0);
-            let revoked = is_service_ip(addr)
-                && approved.as_ref().is_none_or(|nm| {
-                    addr != nm.me.ip && !nm.me.routes.contains(&Ipv4Cidr::new(addr, 32))
-                });
+            let revoked = !local_address(approved.as_deref(), key.0)
+                && !routed_address(approved.as_deref(), key.0);
             if revoked {
                 let _ = conn.app.send(ToApp::Reset);
             }
@@ -188,35 +271,34 @@ impl Stack {
                 changed = self.netmap.changed() => {
                     if changed.is_err() { return; }
                     self.close_revoked_endpoints();
+                    let map = self.netmap.borrow();
+                    self.udp_relays.retain(|(local, _), _| {
+                        local_address(map.as_deref(), local.ip()) || routed_address(map.as_deref(), local.ip())
+                    });
                 },
                 _ = tick.tick() => self.poll_all(),
             }
         }
     }
 
-    fn emit(&mut self, src: Ipv4Addr, dst: Ipv4Addr, payload: IpPayload) {
+    fn emit(&mut self, src: IpAddr, dst: IpAddr, payload: IpPayload) {
         self.ip_id = self.ip_id.wrapping_add(1);
-        let mut p = Ipv4Packet::new(src, dst, payload);
-        p.id = self.ip_id;
-        p.df = true;
-        let _ = self.out.try_send(p.encode());
+        if let Some(bytes) = wire::encode_ip(wire::IpPacket { src, dst, payload }, self.ip_id) {
+            let _ = self.out.try_send(bytes);
+        }
     }
 
     fn emit_seg(&mut self, key: &ConnKey, seg: TcpSegment) {
-        self.emit(v4(key.0), v4(key.2), IpPayload::Tcp(seg));
+        self.emit(key.0, key.2, IpPayload::Tcp(seg));
     }
 
     fn on_packet(&mut self, b: &[u8]) {
-        let Some(p) = wire::decode_ipv4(b) else {
+        let Some(p) = wire::decode_ip(b) else {
             return;
         };
-        let Some(me) = self.my_ip() else { return };
+        let Some(me) = self.my_ip(p.dst) else { return };
         let local = p.dst == me;
-        if !local && is_service_ip(p.dst) {
-            if !self.private_route_approved(p.dst) {
-                return;
-            }
-        } else if !local && !self.cfg.subnet_routes.iter().any(|r| r.contains(p.dst)) {
+        if !local && !routed_address(self.netmap.borrow().as_deref(), p.dst) {
             return;
         }
         match p.payload {
@@ -228,12 +310,61 @@ impl Stack {
                 );
             }
             IpPayload::Tcp(seg) => self.on_tcp(p.src, p.dst, seg),
+            IpPayload::Udp(datagram) => self.on_udp(p.src, p.dst, datagram),
             _ => {}
         }
     }
 
-    fn on_tcp(&mut self, src: Ipv4Addr, dst: Ipv4Addr, seg: TcpSegment) {
-        let key: ConnKey = (IpAddr::V4(dst), seg.dst_port, IpAddr::V4(src), seg.src_port);
+    fn on_udp(&mut self, src: IpAddr, dst: IpAddr, datagram: UdpDatagram) {
+        let (source, local) = (
+            SocketAddr::new(src, datagram.src_port),
+            SocketAddr::new(dst, datagram.dst_port),
+        );
+        if datagram.payload.len() > udp::MAX_PAYLOAD || source.port() == 0 || local.port() == 0 {
+            return;
+        }
+        if let Some(session) = self.udp_clients.get(&local.port()) {
+            if session.remote == source && session.local == dst {
+                let _ = session.reply.try_send(datagram.payload);
+            }
+            return;
+        }
+        let key = (local, source);
+        if let Some(relay) = self.udp_relays.get(&key) {
+            let _ = relay.input.try_send(datagram.payload);
+            return;
+        }
+        if self.udp_relays.len() >= udp::MAX_FLOWS {
+            return;
+        }
+        let target = if Some(dst) == self.my_ip(dst) {
+            self.cfg.serve_udp.get(&local.port()).cloned()
+        } else if matches!(dst, IpAddr::V4(ip) if is_service_ip(ip)) {
+            None
+        } else {
+            Some(local.to_string())
+        };
+        let Some(target) = target else { return };
+        let (tx, rx) = mpsc::channel(32);
+        let _ = tx.try_send(datagram.payload);
+        self.next_udp_flow += 1;
+        let id = self.next_udp_flow;
+        self.udp_relays.insert(key, RelayUdp { id, input: tx });
+        let ev = self.ev_tx.clone();
+        tokio::spawn(async move {
+            udp::relay(target, rx, |data| {
+                !matches!(
+                    ev.try_send(Ev::UdpReply { key, id, data }),
+                    Err(mpsc::error::TrySendError::Closed(_))
+                )
+            })
+            .await;
+            let _ = ev.send(Ev::CloseRelay { key, id }).await;
+        });
+    }
+
+    fn on_tcp(&mut self, src: IpAddr, dst: IpAddr, seg: TcpSegment) {
+        let key: ConnKey = (dst, seg.dst_port, src, seg.src_port);
         let now = self.now();
         if let Some(c) = self.conns.get_mut(&key) {
             let before = c.tcp.buf.len();
@@ -258,16 +389,18 @@ impl Stack {
         if self.dialing.contains(&key) {
             return; // retransmitted SYN while we are still connecting
         }
-        let me = self.my_ip();
+        let me = self.my_ip(dst);
         let target = if Some(dst) == me {
             self.cfg.serve.get(&seg.dst_port).cloned()
-        } else if is_service_ip(dst) {
+        } else if let IpAddr::V4(dst) = dst
+            && is_service_ip(dst)
+        {
             self.cfg
                 .private_endpoints
                 .get(&SocketAddrV4::new(dst, seg.dst_port))
                 .map(SocketAddr::to_string)
         } else {
-            Some(SocketAddr::new(IpAddr::V4(dst), seg.dst_port).to_string())
+            Some(SocketAddr::new(dst, seg.dst_port).to_string())
         };
         let Some(target) = target else {
             trace!("{dst}:{} は公開されていません → RST", seg.dst_port);
@@ -318,8 +451,82 @@ impl Stack {
     fn on_event(&mut self, e: Ev) {
         let now = self.now();
         match e {
+            Ev::OpenUdp { remote, reply } => {
+                self.udp_clients.retain(|_, c| !c.reply.is_closed());
+                let conn = self.my_ip(remote.ip()).and_then(|local| {
+                    if self.udp_clients.len() >= udp::MAX_FLOWS {
+                        return None;
+                    }
+                    let start = rand::random::<u16>() % 16384;
+                    let port = (0..16384).map(|i| 49152 + (start + i) % 16384).find(|p| {
+                        !self.udp_clients.contains_key(p) && !self.cfg.serve_udp.contains_key(p)
+                    })?;
+                    let (tx, rx) = mpsc::channel(32);
+                    self.next_udp_flow += 1;
+                    let id = self.next_udp_flow;
+                    self.udp_clients.insert(
+                        port,
+                        ClientUdp {
+                            id,
+                            local,
+                            remote,
+                            reply: tx,
+                        },
+                    );
+                    Some(UdpConn {
+                        port,
+                        id,
+                        recv: rx,
+                        ev: self.ev_tx.clone(),
+                    })
+                });
+                let _ = reply.send(conn);
+            }
+            Ev::SendUdp { port, id, data } => {
+                if let Some(c) = self
+                    .udp_clients
+                    .get(&port)
+                    .filter(|c| c.id == id && !c.reply.is_closed())
+                {
+                    self.emit(
+                        c.local,
+                        c.remote.ip(),
+                        IpPayload::Udp(UdpDatagram {
+                            src_port: port,
+                            dst_port: c.remote.port(),
+                            payload: data,
+                        }),
+                    );
+                }
+            }
+            Ev::UdpReply {
+                key: (local, remote),
+                id,
+                data,
+            } => {
+                if self
+                    .udp_relays
+                    .get(&(local, remote))
+                    .is_some_and(|flow| flow.id == id)
+                {
+                    self.emit(
+                        local.ip(),
+                        remote.ip(),
+                        IpPayload::Udp(UdpDatagram {
+                            src_port: local.port(),
+                            dst_port: remote.port(),
+                            payload: data,
+                        }),
+                    );
+                }
+            }
+            Ev::CloseRelay { key, id } => {
+                if self.udp_relays.get(&key).is_some_and(|flow| flow.id == id) {
+                    self.udp_relays.remove(&key);
+                }
+            }
             Ev::Connect { dst, port, reply } => {
-                let Some(me) = self.my_ip() else {
+                let Some(me) = self.my_ip(dst) else {
                     let _ = reply.send(Err("まだネットワークに参加していません".into()));
                     return;
                 };
@@ -328,13 +535,13 @@ impl Stack {
                     if !self
                         .conns
                         .keys()
-                        .any(|k| k.1 == p && k.2 == IpAddr::V4(dst) && k.3 == port)
+                        .any(|k| k.1 == p && k.2 == dst && k.3 == port)
                     {
                         break p;
                     }
                 };
-                let key: ConnKey = (IpAddr::V4(me), lport, IpAddr::V4(dst), port);
-                let (tcp, syn) = TcpConn::connect(key, rand::random(), now, OVERLAY_MSS);
+                let key: ConnKey = (me, lport, dst, port);
+                let (tcp, syn) = TcpConn::connect(key, rand::random(), now, tcp_mss(dst));
                 let app = self.new_conn(key, tcp);
                 let c = self.conns.get_mut(&key).unwrap();
                 c.connect_reply = Some(reply);
@@ -343,17 +550,16 @@ impl Stack {
             }
             Ev::Dialed { key, syn, res } => {
                 self.dialing.remove(&key);
-                let dst = v4(key.0);
-                if is_service_ip(dst)
-                    && Some(dst) != self.my_ip()
-                    && !self.private_route_approved(dst)
+                let dst = key.0;
+                if Some(dst) != self.my_ip(dst)
+                    && !routed_address(self.netmap.borrow().as_deref(), dst)
                 {
                     return;
                 }
                 match res {
                     Ok(stream) => {
                         let (tcp, synack) =
-                            TcpConn::accept(key, rand::random(), &syn, now, OVERLAY_MSS);
+                            TcpConn::accept(key, rand::random(), &syn, now, tcp_mss(dst));
                         let app = self.new_conn(key, tcp);
                         self.emit_seg(&key, synack);
                         tokio::spawn(pipe(stream, app));

@@ -2,13 +2,13 @@
 
 [開発者ガイド](README.md)
 
-## IPv4 パケットの入口と転送
+## IP パケットの入口と転送
 
-[エージェントの起動処理](../../src/agent/mod.rs) は、IPv4 パケットの入出力チャネルをエンジンとデバイス処理の間に作ります。ユーザ空間モードでデバイス処理を担当するのは `Netstack`、TUN モードで担当するのは OS の仮想インターフェースとの入出力です。どちらも同じ [`Engine`](../../src/agent/engine.rs) にパケットを渡します。
+エージェントの起動処理は、IPv4 / IPv6 パケットの入出力チャネルを作ります。ユーザ空間モードでは `Netstack` が、TUN モードでは OS の仮想インターフェースが、同じ `Engine` にパケットを渡します。 [エージェントの起動](../../src/agent/mod.rs) · [エンジン](../../src/agent/engine.rs)
 
-送信時、`Engine::on_outbound` は IPv4 の宛先を読み、自ノード宛なら内部へ戻し、ピア宛なら最長一致の経路で送信相手を選びます。経路表の材料は各ピアの自 IP と承認済みのサブネット経路です。`wire.rs` はオーバーレイ上で使う外側フレームの解析・生成と、IPv4 パケットのデコードを担当します。
+送信時、`Engine::on_outbound` は宛先を読み、自ノード宛なら内部へ戻します。IPv4 宛先は最長一致で、IPv6 ピア宛先は各ノードに割り当てたアドレスで選びます。オーバーレイ外の宛先には、明示選択された承認済みの出口ノードも使えます。 `wire.rs` は外側のフレーム形式と、内側の IPv4 / IPv6 パケットを扱います。 [IP パケットの実装](../../src/wire.rs)
 
-受信時、`Engine::on_inbound` は認証済みのピアがその送信元 IPv4 を使えるかを [`PeerInfo::allows_ip`](../../src/proto.rs) で確認し、IP パケットとポートを読み取ります。既存フローの戻り通信か、受信 ACL に合う新しい通信であればデバイス側へ渡します。フローの判定には `netsim-core::acl` のフローキーを使い、古いエントリはタイマで掃除します。
+受信時は、認証済みピアが送信元 IP を使えるか確認します。IPv4 では承認済みの経路も、IPv6 では割り当て済みのノードアドレスを確認します。受信 ACL に合う新規通信と、既存フローへの応答を通します。出口ノードの外部アドレスからの応答は、選択済みのピアと対応する送信フローに限定します。 [受信判定](../../src/agent/engine.rs) · [IPv6 用 ACL](../../src/policy.rs)
 
 ## ピア間のセッション、NAT 越え、リレー
 
@@ -19,17 +19,19 @@
 
 関連する処理は [`engine.rs`](../../src/agent/engine.rs) の `send_ip`、`start_handshake`、`on_pong`、`on_relay` にまとまっています。直接・リレーの選択は外側の配送方法を決めるので、内側に載る仮想 IPv4 や TCP の宛先は変わりません。
 
+外側の IPv4 と IPv6 について、それぞれローカル候補と利用可能な STUN サーバを調べます。明示的にポートマッピングを有効にしたノードでは、UPnP IGD または NAT-PMP の期限付き UDP リースで得た候補も広告します。 [外側のソケット](../../src/underlay.rs) · [ルータのリース管理](../../src/agent/portmap.rs)
+
 ## ユーザ空間モード
 
 [`socks.rs`](../../src/agent/socks.rs) は SOCKS5 CONNECT またはローカルポート転送でアプリの TCP 接続を受け取り、オーバーレイ上の宛先なら [`Netstack::connect`](../../src/agent/netstack.rs) を呼びます。スタックは `netsim-core::tcp::TcpConn` を使って SYN、データ、ACK、再送、FIN/RST を処理します。接続はローカルと相手の IP・ポートで区別し、IPv4 に載せてエンジンへ送ります。
 
 `Netstack` はパケット、アプリのデータ・切断イベント、タイマを処理するタスクです。実 TCP ソケットと仮想 TCP の間は `pipe` がデータを運びます。送信側では未確認のデータ量に上限を設け、ACK で送信余地が戻るまで実ソケットの読取りを待ちます。外向きの SOCKS5 と、着信を実サービスに中継する `--serve` やプライベートエンドポイントが、この TCP スタックを共用します。
 
-このモードのアプリ中継は TCP です。自ノードのオーバーレイ IP 宛の ICMP Echo Request にはスタックが応答します。デバッグ用の `esdn ping` はピア間経路を確認するノード API の操作です。ホスト OS にオーバーレイインターフェースがないため、アプリ側はプロキシやローカル転送を使います。
+UDP は SOCKS5 UDP ASSOCIATE または UDP ローカル転送で取り込みます。中継先の OS ソケットは仮想側の送信元・宛先ごとに管理し、アイドル時間で解放します。IPv4 / IPv6 ともに自ノード宛の ICMP Echo に応答します。`esdn ping` はピア間経路を確認するノード API の操作です。 [UDP ソケット処理](../../src/agent/udp.rs) · [SOCKS5 と転送](../../src/agent/socks.rs)
 
 ## TUN モード
 
-[`tun.rs`](../../src/agent/tun.rs) は Linux の TUN または Windows の Wintun を開き、OS の IP パケットをエンジンと交換します。TCP/IP の終端は OS が担当します。マップが更新されるとインターフェースの IPv4 とピアの承認済み経路を同期し、必要なら OS の名前解決に MagicDNS を登録します。Linux では systemd-resolved、Windows では NRPT を使います。TUN の利用には仮想インターフェースを設定できる権限が必要です。
+Linux の TUN または Windows の Wintun を開き、OS の IP パケットをエンジンと交換します。TCP/IP の終端は OS が担当します。マップが更新されると IPv4 / IPv6 のアドレスと承認済みサブネット経路を同期します。MagicDNS を OS に登録する場合、Linux では systemd-resolved、Windows では NRPT を使います。 [TUN と OS 設定](../../src/agent/tun.rs)
 
 | 観点 | ユーザ空間 | TUN |
 | --- | --- | --- |
@@ -40,4 +42,4 @@
 
 ## MagicDNS
 
-[`magicdns.rs`](../../src/agent/magicdns.rs) は `NetMap` のノード名、ドメイン、IPv4 から DNS 応答を作り、A と PTR を扱います。設定があれば対象外の問い合わせを上流 DNS へ転送します。SOCKS5 とローカル転送は [`socks.rs`](../../src/agent/socks.rs) の `lookup` でノード名を直接マップから引けるため、クライアント OS に DNS の設定を追加せずノード名を使えます。専用 IP はノード名に自動登録されないので、IP を指定するか利用環境で名前解決を設定します。
+MagicDNS は `NetMap` のノード名、ドメイン、IP から A、AAAA、PTR を返します。設定があれば対象外の問い合わせを上流 DNS へ転送します。SOCKS5 とローカル転送は `lookup` でノード名を直接マップから引き、IPv4 を選びます。IPv6 アドレスで接続したい場合は、そのアドレスを指定できます。専用 IP の名前解決は利用環境で設定します。 [DNS 応答](../../src/agent/magicdns.rs) · [宛先選択](../../src/agent/socks.rs)

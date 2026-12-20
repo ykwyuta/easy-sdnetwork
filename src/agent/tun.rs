@@ -17,6 +17,7 @@ use tracing::{info, warn};
 trait Device: Send + Sync + 'static {
     fn name(&self) -> &str;
     fn set_address(&self, ip: Ipv4Addr, prefix: u8, old: Option<(Ipv4Addr, u8)>) -> Result<()>;
+    fn set_address6(&self, ip: std::net::Ipv6Addr, old: Option<std::net::Ipv6Addr>) -> Result<()>;
     fn add_route(&self, cidr: &str) -> Result<()>;
     fn del_route(&self, cidr: &str) -> Result<()>;
     /// Send queries for `domain` to `server` (port 53). Best effort.
@@ -48,11 +49,20 @@ async fn sync(
 ) {
     let ifc = dev.name().to_string();
     let mut addr: Option<(Ipv4Addr, u8)> = None;
+    let mut addr6 = None;
     let mut routes: Vec<String> = vec![];
     let mut dns_task: Option<tokio::task::JoinHandle<()>> = None;
     loop {
         let snap = nm.borrow_and_update().clone();
         if let Some(m) = snap {
+            if let Some(a6) = m.me.ip6
+                && addr6 != Some(a6)
+            {
+                match dev.set_address6(a6, addr6) {
+                    Ok(()) => addr6 = Some(a6),
+                    Err(e) => warn!("IPv6 アドレス設定に失敗: {e:#}"),
+                }
+            }
             let a = (m.me.ip, m.prefix.prefix);
             if addr != Some(a) {
                 match dev.set_address(a.0, a.1, addr) {
@@ -197,6 +207,23 @@ mod platform {
                 &self.name,
             ])
         }
+        fn set_address6(
+            &self,
+            addr: std::net::Ipv6Addr,
+            old: Option<std::net::Ipv6Addr>,
+        ) -> Result<()> {
+            if let Some(old) = old {
+                let _ = ip(&["-6", "addr", "del", &format!("{old}/64"), "dev", &self.name]);
+            }
+            ip(&[
+                "-6",
+                "addr",
+                "replace",
+                &format!("{addr}/64"),
+                "dev",
+                &self.name,
+            ])
+        }
         fn add_route(&self, cidr: &str) -> Result<()> {
             ip(&["route", "replace", cidr, "dev", &self.name])
         }
@@ -326,6 +353,39 @@ mod platform {
                 .set_network_addresses_tuple(a.into(), mask(prefix).into(), None)
                 .map_err(|e| anyhow!("{e}"))
         }
+        fn set_address6(
+            &self,
+            addr: std::net::Ipv6Addr,
+            old: Option<std::net::Ipv6Addr>,
+        ) -> Result<()> {
+            if let Some(old) = old {
+                let _ = run(
+                    "netsh",
+                    &[
+                        "interface",
+                        "ipv6",
+                        "delete",
+                        "address",
+                        &self.name,
+                        &old.to_string(),
+                        "store=active",
+                    ],
+                );
+            }
+            run(
+                "netsh",
+                &[
+                    "interface",
+                    "ipv6",
+                    "add",
+                    "address",
+                    &self.name,
+                    &format!("{addr}/64"),
+                    "store=active",
+                ],
+            )?;
+            Ok(())
+        }
         fn add_route(&self, cidr: &str) -> Result<()> {
             run(
                 "netsh",
@@ -423,6 +483,21 @@ mod platform {
             .get_adapter_index()
             .map_err(|e| anyhow!("{e}"))
             .context("アダプタ番号")?;
+        // wintun::Adapter::set_mtu configures the IPv4 interface only.
+        if let Err(e) = run(
+            "netsh",
+            &[
+                "interface",
+                "ipv6",
+                "set",
+                "interface",
+                &format!("interface={index}"),
+                &format!("mtu={}", crate::wire::OVERLAY_MTU),
+                "store=active",
+            ],
+        ) {
+            warn!("IPv6 MTU の設定に失敗: {e}");
+        }
         let ifname = adapter.get_name().unwrap_or_else(|_| name.to_string());
         info!("Wintun アダプタ {ifname} (index {index}) を作成しました");
 
@@ -432,7 +507,7 @@ mod platform {
                 match rs.receive_blocking() {
                     Ok(p) => {
                         let b = p.bytes();
-                        if b.first().is_some_and(|v| v >> 4 == 4)
+                        if matches!(b.first().map(|v| v >> 4), Some(4 | 6))
                             && to_engine.blocking_send(b.to_vec()).is_err()
                         {
                             return;

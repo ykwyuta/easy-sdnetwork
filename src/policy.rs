@@ -17,12 +17,14 @@
 //! Destinations are `selector:ports` with ports `*`, `22`, `80,443` or
 //! `8000-8099`. Without a policy file everything is allowed.
 
+use crate::ipv6::{self, Cidr6};
 use anyhow::{Context, Result, bail};
 use netsim_core::Ipv4Cidr;
 use netsim_core::acl::{AclAction, AclProto, AclRule};
+use netsim_core::packet::IpPayload;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Policy {
@@ -63,6 +65,34 @@ pub struct NodeFacts {
     pub ip: Ipv4Addr,
     pub tags: Vec<String>,
     pub routes: Vec<Ipv4Cidr>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Acl6Rule {
+    proto: AclProto,
+    src: Cidr6,
+    dst: Cidr6,
+    ports: Ports,
+}
+
+impl Acl6Rule {
+    pub(crate) fn matches(&self, packet: &crate::wire::IpPacket) -> bool {
+        let (IpAddr::V6(src), IpAddr::V6(dst)) = (packet.src, packet.dst) else {
+            return false;
+        };
+        let (proto, port) = match &packet.payload {
+            IpPayload::Tcp(s) => (AclProto::Tcp, Some(s.dst_port)),
+            IpPayload::Udp(d) => (AclProto::Udp, Some(d.dst_port)),
+            IpPayload::Icmp(_) => (AclProto::Icmp, None),
+            _ => (AclProto::Any, None),
+        };
+        (self.proto == AclProto::Any || self.proto == proto)
+            && self.src.contains(src)
+            && self.dst.contains(dst)
+            && self
+                .ports
+                .is_none_or(|(lo, hi)| port.is_some_and(|p| (lo..=hi).contains(&p)))
+    }
 }
 
 impl Policy {
@@ -152,6 +182,85 @@ impl Policy {
                     .any(|m| self.selector_matches(m, node, depth + 1));
         }
         false
+    }
+
+    fn resolve6(&self, sel: &str, nodes: &[NodeFacts], depth: usize) -> Vec<Cidr6> {
+        let sel = sel.trim();
+        if let Ok(network) = sel.parse() {
+            return vec![network];
+        }
+        if sel == "*" {
+            return vec![Cidr6 {
+                addr: Ipv6Addr::UNSPECIFIED,
+                prefix: 0,
+            }];
+        }
+        if let Some(members) = self.groups.get(sel) {
+            return if depth < 8 {
+                members
+                    .iter()
+                    .flat_map(|m| self.resolve6(m, nodes, depth + 1))
+                    .collect()
+            } else {
+                vec![]
+            };
+        }
+        nodes
+            .iter()
+            .filter(|node| self.selector_matches(sel, node, depth))
+            .map(|node| Cidr6 {
+                addr: ipv6::node_address(node.ip),
+                prefix: 128,
+            })
+            .collect()
+    }
+
+    pub fn compile_for6(
+        &self,
+        target: &NodeFacts,
+        nodes: &[NodeFacts],
+        exit: bool,
+    ) -> Vec<Acl6Rule> {
+        let mut out = Vec::new();
+        let own = ipv6::node_address(target.ip);
+        for entry in &self.acls {
+            let proto = proto_of(&entry.proto).unwrap_or(AclProto::Any);
+            let sources: Vec<_> = entry
+                .src
+                .iter()
+                .flat_map(|s| self.resolve6(s, nodes, 0))
+                .collect();
+            for dest in &entry.dst {
+                let Ok((host, ports)) = split_dst(dest) else {
+                    continue;
+                };
+                for mut dst in self.resolve6(host, nodes, 0) {
+                    if !exit {
+                        if !dst.contains(own) {
+                            continue;
+                        }
+                        dst = Cidr6 {
+                            addr: own,
+                            prefix: 128,
+                        };
+                    }
+                    for &src in &sources {
+                        for &ports in &ports {
+                            let rule = Acl6Rule {
+                                proto,
+                                src,
+                                dst,
+                                ports,
+                            };
+                            if !out.contains(&rule) {
+                                out.push(rule);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out
     }
 
     /// Routes from `advertised` that the policy approves automatically.
@@ -250,6 +359,10 @@ pub fn split_dst(d: &str) -> Result<(&str, Vec<Ports>)> {
     let (host, ports) = d
         .rsplit_once(':')
         .with_context(|| format!("宛先は host:ports の形式です: {d}"))?;
+    let host = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
     if ports.trim() == "*" {
         return Ok((host, vec![None]));
     }

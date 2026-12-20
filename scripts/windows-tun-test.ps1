@@ -54,6 +54,8 @@ try {
     $st = & $Esdn status --json | ConvertFrom-Json
     $web = ($st.peers | Where-Object { $_.name -eq "web" }).ip
     if (-not $web) { Fail "peer web not in the network map" }
+    $web6 = ($st.peers | Where-Object { $_.name -eq "web" }).ip6
+    if (-not $web6) { Fail "peer web has no overlay IPv6 address" }
 
     Write-Host "== ping $web (Windows ICMP → Wintun → esdn → netsim-core)"
     $ok = $false
@@ -80,6 +82,8 @@ try {
     $code = curl.exe -s -o NUL -w "%{http_code}" --max-time 20 http://web.esdn/
     Write-Host "HTTP $code"
     if ($code -ne "200") { Fail "HTTP over the overlay failed ($code)" }
+    $code6 = curl.exe -6 -g -sS -o NUL -w "%{http_code}" --max-time 20 "http://[$web6]/"
+    if ($code6 -ne "200") { Fail "IPv6 HTTP over the overlay failed ($code6)" }
 
     & $Esdn status
     Write-Host "OK: Windows TUN (Wintun) works"

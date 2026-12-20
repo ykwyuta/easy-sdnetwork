@@ -1,12 +1,12 @@
 # easy-sdnetwork 開発者ガイド
 
-easy-sdnetwork は、複数のマシンを暗号化された IPv4 オーバーレイに参加させる Rust 製のメッシュ VPN です。単一バイナリ `esdn` が、コーディネーションサーバ、ノードエージェント、管理 CLI の入口になります。コマンドの使い方は [リポジトリの README](../../README.md) を参照してください。このガイドでは、登録・経路配布・TCP 接続がどのタスクとソースを通るかを扱います。
+easy-sdnetwork は、複数のマシンを暗号化された IPv4 / IPv6 オーバーレイに参加させる Rust 製のメッシュ VPN です。単一バイナリ `esdn` が、コーディネーションサーバ、ノードエージェント、管理 CLI の入口になります。コマンドの使い方は [リポジトリの README](../../README.md) を参照してください。このガイドでは、登録・経路配布・TCP と UDP の通信がどのタスクとソースを通るかを扱います。
 
 ## 章構成
 
 1. [制御プレーンと管理](control-plane.md) — CLI、ノード登録、永続状態、ネットワークマップ、経路承認、ACL、管理 API
-2. [データプレーンと動作モード](data-plane.md) — IPv4 の経路検索、ピア間セッション、NAT 越えとリレー、ユーザ空間 TCP、TUN、MagicDNS
-3. [サービス接続とプライベートエンドポイント](services.md) — SOCKS5、ローカルポート転送、ポート公開、サブネットルータ、既存 IP と専用 IP の中継
+2. [データプレーンと動作モード](data-plane.md) — IPv4 / IPv6、ピア間セッション、NAT 越えとリレー、ユーザ空間 TCP・UDP、TUN、MagicDNS
+3. [サービス接続とプライベートエンドポイント](services.md) — SOCKS5、ローカルポート転送、ポート公開、サブネットルータ、プライベートエンドポイント、出口ノード
 4. [診断、ビルド、テスト](development.md) — 障害の切り分け、テスト構成、OS 別の検証、`netsim-core` 依存の扱い
 
 ## 全体構成
@@ -23,7 +23,7 @@ flowchart LR
     Admin["esdn admin・管理 Web"] --> Control
 ```
 
-[`src/main.rs`](../../src/main.rs) が CLI の引数を解釈し、サーバには `ControlConfig`、エージェントには `AgentConfig` を渡します。[`agent::start`](../../src/agent/mod.rs) は Tokio 上にピア間エンジン、制御クライアント、ユーザ空間 TCP または TUN の入出力を構成します。ノードの IPv4、ピア、経路、ACL はネットワークマップにまとめられ、エンジンと各タスクで共有されます。
+CLI が引数を解釈し、サーバには `ControlConfig`、エージェントには `AgentConfig` を渡します。Tokio 上でピア間エンジン、制御クライアント、ユーザ空間スタックまたは TUN の入出力を動かします。両アドレスファミリーのノード IP、ピア、経路、ACL はネットワークマップにまとめ、エンジンと各タスクで共有します。 [CLI](../../src/main.rs) · [エージェントの起動](../../src/agent/mod.rs)
 
 ## まず読むソース
 
