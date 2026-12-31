@@ -272,6 +272,12 @@ pub struct Status {
     pub endpoints: Vec<SocketAddr>,
     pub peers: Vec<PeerStatus>,
     pub pending_routes: Vec<Ipv4Cidr>,
+    /// This node's approved subnet routes.
+    #[serde(default)]
+    pub routes: Vec<Ipv4Cidr>,
+    /// The overlay prefix.
+    #[serde(default)]
+    pub prefix: Option<Ipv4Cidr>,
     pub socks5: Option<String>,
     pub dns: Option<String>,
     pub message: Option<String>,

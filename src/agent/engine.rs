@@ -497,6 +497,8 @@ impl Engine {
             s.exit_node = exit.map(|p| p.name.clone());
             s.key_expires = nm.me.key_expires;
             s.pending_routes = nm.pending_routes.clone();
+            s.routes = nm.me.routes.clone();
+            s.prefix = Some(nm.prefix);
         });
         self.netmap_tx.send_replace(Some(Arc::new(nm)));
     }
@@ -1528,6 +1530,8 @@ mod tests {
                 endpoints: vec![],
                 peers: vec![],
                 pending_routes: vec![],
+                routes: vec![],
+                prefix: None,
                 socks5: None,
                 dns: None,
                 message: None,

@@ -340,6 +340,8 @@ pub async fn start(cfg: AgentConfig) -> Result<Agent> {
             endpoints: vec![],
             peers: vec![],
             pending_routes: vec![],
+            routes: vec![],
+            prefix: None,
             socks5: None,
             dns: None,
             message: None,
