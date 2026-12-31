@@ -34,6 +34,7 @@ cargo clippy --all-targets -- -D warnings
 ## OS と NAT の検証
 
 - [`scripts/nat-lab.sh`](../../scripts/nat-lab.sh) は Linux のネットワーク名前空間と NAT を使い、複数 NAT を挟む接続、直接 UDP、対称型 NAT を想定したリレーフォールバックを検証します。TUN クライアントの OS TCP とユーザ空間 TCP の接続も確認します。
+- [`scripts/ikev2-lab.sh`](../../scripts/ikev2-lab.sh) は、strongSwan のクライアントを iPhone 役にして、[`examples/ikev2`](../../examples/ikev2) の設定で IKEv2 ゲートウェイからオーバーレイに入れることを検証します (失効・弱い暗号の拒否、ACL、MagicDNS、ファイアウォールを含む)。手順は [iPhone から接続する](../ikev2-iphone.md) を参照してください。
 - [`scripts/windows-tun-test.ps1`](../../scripts/windows-tun-test.ps1) は Windows の Wintun を使うエージェントとユーザ空間エージェントを起動し、アダプタ、IP、ping、OS の MagicDNS、HTTP を検証します。実行には管理者権限と、`esdn.exe` の隣に対応する `wintun.dll` が必要です。
 - [GitHub Actions](../../.github/workflows/build.yml) は通常のテストに加え、Linux の NAT ラボと Windows の Wintun テストを実行します。ローカルでユーザ空間の機能を変更した場合は、まず実ソケットの結合テストで確認し、OS に経路を登録する処理の変更は該当 OS のテストで確かめます。
 

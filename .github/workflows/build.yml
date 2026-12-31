@@ -25,6 +25,11 @@ jobs:
           sudo apt-get install -y iproute2 iputils-ping iptables
           sudo scripts/nat-lab.sh target/debug/esdn
           sudo SYMMETRIC=1 scripts/nat-lab.sh target/debug/esdn
+      - name: IKEv2 gateway lab (strongSwan client as iPhone → esdn overlay)
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y strongswan-swanctl strongswan-charon strongswan-pki libcharon-extra-plugins libstrongswan-standard-plugins curl
+          sudo scripts/ikev2-lab.sh target/debug/esdn
 
   windows:
     runs-on: windows-latest

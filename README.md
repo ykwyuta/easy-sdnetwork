@@ -288,6 +288,12 @@ esdn admin approve-exit gateway --revoke
 出口ノードが中継するのはインターネットのアドレスだけで、出口ノード側の LAN (プライベートアドレス: `10.0.0.0/8`・`172.16.0.0/12`・`192.168.0.0/16`・`100.64.0.0/10`・`fc00::/7` など) へは中継しません。
 LAN も使わせる場合は、出口ノードを `esdn up --advertise-exit-node --exit-node-allow-lan` で起動するか、その LAN をサブネット経路として広告・承認します。
 
+### iPhone / iPad / Mac から (IKEv2)
+
+アプリを入れずに、OS 標準の IKEv2 VPN でオーバーレイに入れます。IKEv2 は strongSwan に任せ、esdn のノード (TUN モード) をゲートウェイにして、iPhone 用のアドレス範囲をサブネット経路として広告します。
+暗号は AES-256-GCM / SHA-384 / ECDH P-384 (PFS あり)、認証は双方とも証明書 (CRL で失効) に固定します。iPhone には構成プロファイルを 1 回入れるだけです。
+手順と設定例: [docs/ikev2-iphone.md](docs/ikev2-iphone.md)、[`examples/ikev2/`](examples/ikev2)
+
 ### ノード鍵の有効期限
 
 制御サーバは登録時から既定90日でノード鍵を失効させます。`esdn control --node-key-hours 2160` で設定します。`0` は新規鍵を無期限にします。
