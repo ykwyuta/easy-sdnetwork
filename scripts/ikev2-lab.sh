@@ -22,8 +22,18 @@ NS="inet gw srv phone"
 CHARON=${CHARON:-/usr/lib/ipsec/charon}
 [ -x "$CHARON" ] || CHARON=/usr/libexec/ipsec/charon
 
+# Ubuntu's AppArmor profiles keep charon and swanctl inside /etc; the lab's
+# configs live in $WORK, so lift those profiles for the run
+AA_PROFILES=()
+for f in /etc/apparmor.d/usr.lib.ipsec.charon /etc/apparmor.d/usr.sbin.swanctl; do
+  if [ -f "$f" ] && command -v apparmor_parser >/dev/null && [ -d /sys/kernel/security/apparmor ]; then
+    apparmor_parser -R "$f" 2>/dev/null && AA_PROFILES+=("$f")
+  fi
+done
+
 cleanup() {
   set +e
+  for f in "${AA_PROFILES[@]}"; do apparmor_parser -r "$f"; done
   for p in $(jobs -p); do kill "$p" 2>/dev/null; done
   for n in $NS; do ip netns pids "$n" 2>/dev/null | xargs -r kill 2>/dev/null; done
   sleep 0.3
