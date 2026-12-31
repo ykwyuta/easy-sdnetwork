@@ -95,8 +95,14 @@ try {
     }
     Write-Host "== the local API refuses a wrong token"
     Set-Content -NoNewline -Path wrong.api-token -Value ("0" * 64)
-    & $Esdn status --state wrong.json 2>$null
-    if ($LASTEXITCODE -eq 0) { Fail "local API accepted a wrong token" }
+    # the refusal goes to stderr: do not let PowerShell turn it into a throw
+    $prev = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    $out = (& $Esdn status --state wrong.json 2>&1 | Out-String)
+    $code = $LASTEXITCODE
+    $ErrorActionPreference = $prev
+    Write-Host $out.Trim()
+    if ($code -eq 0) { Fail "local API accepted a wrong token" }
 
     & $Esdn status --state win.json
     Write-Host "OK: Windows TUN (Wintun) works"
