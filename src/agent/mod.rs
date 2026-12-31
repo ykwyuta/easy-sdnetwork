@@ -561,9 +561,12 @@ async fn local_conn(s: TcpStream, cmd: mpsc::Sender<Cmd>, ctl: mpsc::Sender<CtlO
         let req: LocalReq = match serde_json::from_str(&line) {
             Ok(r) => r,
             Err(e) => {
+                // Anything that is not our JSON (an HTTP request from a web
+                // page, say) ends the connection: a request body must never
+                // be read as a later command.
                 w.write_all(format!("{}\n", json!({"error": e.to_string()})).as_bytes())
                     .await?;
-                continue;
+                return Ok(());
             }
         };
         match req {

@@ -62,9 +62,20 @@ fn accept() -> String {
 #[derive(Clone, Debug)]
 pub struct NodeFacts {
     pub name: String,
+    /// Whether the name was given by the admin (an auth key issued for the
+    /// name, or `esdn admin rename`). A node picks its own hostname, so only
+    /// confirmed names are matched by name selectors: otherwise any holder
+    /// of an auth key could join as `alice-laptop` and inherit her rules.
+    pub name_confirmed: bool,
     pub ip: Ipv4Addr,
     pub tags: Vec<String>,
     pub routes: Vec<Ipv4Cidr>,
+}
+
+impl NodeFacts {
+    fn name_matches(&self, sel: &str) -> bool {
+        self.name_confirmed && self.name.eq_ignore_ascii_case(sel)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -161,7 +172,7 @@ impl Policy {
                 .map(|n| Ipv4Cidr::new(n.ip, 32))
                 .collect();
         }
-        if let Some(n) = nodes.iter().find(|n| n.name.eq_ignore_ascii_case(sel)) {
+        if let Some(n) = nodes.iter().find(|n| n.name_matches(sel)) {
             return vec![Ipv4Cidr::new(n.ip, 32)];
         }
         match sel.parse::<Ipv4Cidr>() {
@@ -171,8 +182,7 @@ impl Policy {
     }
 
     fn selector_matches(&self, sel: &str, node: &NodeFacts, depth: usize) -> bool {
-        if sel == "*" || sel.eq_ignore_ascii_case(&node.name) || node.tags.iter().any(|t| t == sel)
-        {
+        if sel == "*" || node.name_matches(sel) || node.tags.iter().any(|t| t == sel) {
             return true;
         }
         if let Some(members) = self.groups.get(sel) {
@@ -463,6 +473,7 @@ mod tests {
     fn node(name: &str, ip: [u8; 4], tags: &[&str], routes: &[&str]) -> NodeFacts {
         NodeFacts {
             name: name.into(),
+            name_confirmed: true,
             ip: Ipv4Addr::from(ip),
             tags: tags.iter().map(|s| s.to_string()).collect(),
             routes: routes.iter().map(|r| r.parse().unwrap()).collect(),

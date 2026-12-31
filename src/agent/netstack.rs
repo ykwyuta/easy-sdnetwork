@@ -18,7 +18,7 @@ use netsim_core::SimTime;
 use netsim_core::packet::{IcmpPacket, IpPayload, TcpFlags, TcpSegment, UdpDatagram};
 use netsim_core::tcp::{ConnKey, TcpConn, TcpEvent, reset_for};
 use std::collections::{HashMap, HashSet};
-use std::net::{IpAddr, SocketAddr, SocketAddrV4};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -214,12 +214,26 @@ fn local_address(map: Option<&crate::proto::NetMap>, addr: IpAddr) -> bool {
     })
 }
 
+/// Addresses a subnet router never dials for a peer, whatever routes were
+/// approved: its own loopback (local services such as the agent's API), link
+/// local (cloud metadata), and addresses that are not one host.
+fn dialable(ip: Ipv4Addr) -> bool {
+    !(ip.is_loopback()
+        || ip.is_link_local()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        || ip.is_broadcast()
+        || ip.octets()[0] == 0)
+}
+
 fn routed_address(map: Option<&crate::proto::NetMap>, addr: IpAddr) -> bool {
     map.is_some_and(|m| {
         let subnet = if let IpAddr::V4(v4) = addr {
-            m.me.routes
-                .iter()
-                .any(|route| crate::private_endpoint::route_matches(route, v4))
+            dialable(v4)
+                && m.me
+                    .routes
+                    .iter()
+                    .any(|route| crate::private_endpoint::route_matches(route, v4))
         } else {
             false
         };
@@ -703,4 +717,53 @@ pub async fn pipe(stream: TcpStream, conn: AppConn) {
     }
     // the overlay side is gone (closed or reset): stop reading too
     reader.abort();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::keys::KeyPair;
+    use crate::proto::{NetMap, PeerInfo};
+    use netsim_core::Ipv4Cidr;
+
+    #[test]
+    fn a_subnet_router_never_dials_its_own_loopback() {
+        let route = |s: &str| s.parse::<Ipv4Cidr>().unwrap();
+        let me = PeerInfo {
+            key: KeyPair::generate().public,
+            name: "router".into(),
+            fqdn: "router.esdn".into(),
+            ip: Ipv4Addr::new(100, 64, 0, 1),
+            ip6: None,
+            exit: false,
+            endpoints: vec![],
+            routes: vec![route("0.0.0.0/1"), route("128.0.0.0/1")],
+            tags: vec![],
+            os: "test".into(),
+            online: true,
+            last_seen: 0,
+            key_expires: None,
+        };
+        let map = NetMap {
+            me,
+            peers: vec![],
+            domain: "esdn".into(),
+            prefix: route("100.64.0.0/10"),
+            packet_filter: vec![],
+            packet_filter6: vec![],
+            pending_routes: vec![],
+        };
+        let routed = |ip: &str| routed_address(Some(&map), ip.parse().unwrap());
+        assert!(routed("192.168.1.10"));
+        assert!(routed("10.0.0.1"));
+        for ip in [
+            "127.0.0.1",
+            "127.1.2.3",
+            "169.254.169.254",
+            "0.0.0.0",
+            "224.0.0.1",
+        ] {
+            assert!(!routed(ip), "{ip} must not be dialed");
+        }
+    }
 }

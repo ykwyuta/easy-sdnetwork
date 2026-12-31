@@ -115,6 +115,10 @@ async fn os_dns(
     nm: NetMapRx,
     upstream: Option<SocketAddr>,
 ) {
+    if !crate::proto::valid_domain(&domain) {
+        warn!("MagicDNS ドメイン {domain:?} が不正なため OS の DNS 設定を行いません");
+        return;
+    }
     let bind = SocketAddr::from((ip, 53));
     // the address may need a moment before it can be bound (DAD on Windows)
     let mut sock = None;
@@ -442,20 +446,25 @@ mod platform {
         (h & !(0xf000u128 << 64) | (0x4000u128 << 64)) & !(0xc000u128 << 48) | (0x8000u128 << 48)
     }
 
+    /// Load wintun.dll by full path only: next to esdn.exe, or installed in
+    /// System32. The DLL search order (current directory, PATH) is never
+    /// used, so a wintun.dll planted elsewhere cannot run as administrator.
     fn load_wintun() -> Result<wintun::Wintun> {
         let exe_dir = std::env::current_exe()
             .ok()
             .and_then(|p| p.parent().map(|d| d.join("wintun.dll")));
-        if let Some(p) = exe_dir.filter(|p| p.exists()) {
-            return unsafe { wintun::load_from_path(&p) }
-                .map_err(|e| anyhow!("{} を読み込めません: {e}", p.display()));
+        let system = std::env::var_os("SystemRoot")
+            .map(|r| std::path::Path::new(&r).join("System32").join("wintun.dll"));
+        for p in [exe_dir, system].into_iter().flatten() {
+            if p.is_file() {
+                return unsafe { wintun::load_from_path(&p) }
+                    .map_err(|e| anyhow!("{} を読み込めません: {e}", p.display()));
+            }
         }
-        unsafe { wintun::load() }.map_err(|_| {
-            anyhow!(
-                "wintun.dll が見つかりません。https://www.wintun.net/ から入手し、\
-                 アーキテクチャに合った wintun.dll (例: bin/amd64/wintun.dll) を esdn.exe と同じフォルダに置いてください"
-            )
-        })
+        Err(anyhow!(
+            "wintun.dll が見つかりません。https://www.wintun.net/ から入手し、\
+             アーキテクチャに合った wintun.dll (例: bin/amd64/wintun.dll) を esdn.exe と同じフォルダに置いてください"
+        ))
     }
 
     pub fn open(

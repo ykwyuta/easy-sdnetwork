@@ -308,6 +308,65 @@ fn icmp6_echo(kind: u8, id: u16, seq: u16, data: Vec<u8>) -> Vec<u8> {
     bytes
 }
 
+/// The pieces of an IPv4 fragment that the packet filter needs.
+pub struct Ipv4Fragment {
+    pub src: Ipv4Addr,
+    pub dst: Ipv4Addr,
+    pub proto: u8,
+    pub id: u16,
+    /// Byte offset of this fragment's data in the original datagram.
+    pub offset: u16,
+    /// For the first fragment: its decoded transport header (ports are what
+    /// the filter looks at) and that header's length in bytes. `None` when the
+    /// first fragment is too short to hold the whole header (the "tiny
+    /// fragment" trick), which must be dropped.
+    pub head: Option<(IpPayload, u16)>,
+}
+
+/// `Some` when `b` is an IPv4 fragment (more-fragments set or offset > 0).
+pub fn ipv4_fragment(b: &[u8]) -> Option<Ipv4Fragment> {
+    if b.len() < 20 || b[0] >> 4 != 4 {
+        return None;
+    }
+    let ihl = ((b[0] & 0x0f) as usize) * 4;
+    let total = (u16::from_be_bytes([b[2], b[3]]) as usize).min(b.len());
+    if ihl < 20 || total < ihl {
+        return None;
+    }
+    let flags = u16::from_be_bytes([b[6], b[7]]);
+    let more = flags & 0x2000 != 0;
+    let offset = (flags & 0x1fff) * 8;
+    if !more && offset == 0 {
+        return None;
+    }
+    let (src, dst) = ipv4_addrs(b)?;
+    let proto = b[9];
+    let body = &b[ihl..total];
+    let head = if offset != 0 {
+        None
+    } else {
+        match proto {
+            PROTO_TCP => decode_l4(proto, body).map(|l4| (l4, u16::from(body[12] >> 4) * 4)),
+            PROTO_UDP | PROTO_ICMP => decode_l4(proto, body).map(|l4| (l4, 8)),
+            _ => Some((
+                IpPayload::Raw {
+                    proto,
+                    data: Vec::new(),
+                },
+                0,
+            )),
+        }
+    };
+    Some(Ipv4Fragment {
+        src,
+        dst,
+        proto,
+        id: u16::from_be_bytes([b[4], b[5]]),
+        offset,
+        head,
+    })
+}
+
 /// Decode IPv4 bytes into netsim-core's structured packet.
 pub fn decode_ipv4(b: &[u8]) -> Option<Ipv4Packet> {
     if b.len() < 20 || b[0] >> 4 != 4 {

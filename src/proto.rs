@@ -120,6 +120,39 @@ pub struct NetMap {
     pub pending_routes: Vec<Ipv4Cidr>,
 }
 
+/// A DNS domain made of plain labels (`esdn`, `corp.example`): letters,
+/// digits and inner hyphens only. The agent hands the domain to OS commands
+/// (resolvectl, PowerShell), so nothing else may get through.
+pub fn valid_domain(d: &str) -> bool {
+    !d.is_empty()
+        && d.len() <= 253
+        && d.split('.').all(|l| {
+            !l.is_empty()
+                && l.len() <= 63
+                && !l.starts_with('-')
+                && !l.ends_with('-')
+                && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+}
+
+#[cfg(test)]
+#[test]
+fn domains() {
+    assert!(valid_domain("esdn"));
+    assert!(valid_domain("corp.example"));
+    for bad in [
+        "",
+        "a..b",
+        "-a",
+        "x'; Remove-Item C:\\ -Recurse; '",
+        "a b",
+        "a.",
+        "é",
+    ] {
+        assert!(!valid_domain(bad), "{bad}");
+    }
+}
+
 pub fn json_frame<T: Serialize>(m: &T) -> Vec<u8> {
     let mut v = vec![KIND_JSON];
     serde_json::to_writer(&mut v, m).expect("serialize");
@@ -163,6 +196,10 @@ pub enum AdminReq {
         /// Lifetime in hours (default 24).
         #[serde(default)]
         expiry_hours: Option<u64>,
+        /// Node name the joining node gets (confirmed, so the policy may
+        /// refer to it). Such a key is single-use.
+        #[serde(default)]
+        name: Option<String>,
     },
     AuthKeys,
     DeleteNode {

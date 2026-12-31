@@ -101,6 +101,53 @@ impl KeyPair {
     }
 }
 
+/// Write a file that holds private keys so only its owner can read it.
+/// On unix it is created with mode 0600 (never readable by others, not even
+/// briefly); on Windows inherited permissions are removed and only the
+/// current user, SYSTEM and Administrators keep access.
+pub fn write_private(path: &std::path::Path, data: &[u8]) -> Result<()> {
+    use std::io::Write;
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        o.mode(0o600);
+    }
+    let mut f = o
+        .open(path)
+        .with_context(|| format!("{} を書き込めません", path.display()))?;
+    #[cfg(unix)]
+    {
+        // an existing file keeps its old mode with OpenOptions::mode
+        use std::os::unix::fs::PermissionsExt;
+        f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    #[cfg(windows)]
+    restrict_to_owner(path);
+    f.write_all(data)?;
+    f.sync_all()?;
+    Ok(())
+}
+
+#[cfg(windows)]
+fn restrict_to_owner(path: &std::path::Path) {
+    let user = match (std::env::var("USERDOMAIN"), std::env::var("USERNAME")) {
+        (Ok(d), Ok(u)) => format!("{d}\\{u}:F"),
+        (_, Ok(u)) => format!("{u}:F"),
+        _ => return,
+    };
+    let ok = std::process::Command::new("icacls")
+        .arg(path)
+        .args(["/inheritance:r", "/grant:r", &user])
+        .args(["/grant:r", "*S-1-5-18:F", "/grant:r", "*S-1-5-32-544:F"])
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if !ok {
+        tracing::warn!("{} のアクセス権を制限できませんでした", path.display());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -134,5 +181,21 @@ mod tests {
         let n = ti.write_message(7, b"data", &mut m1).unwrap();
         let k = tr.read_message(7, &m1[..n], &mut p).unwrap();
         assert_eq!(&p[..k], b"data");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_files_are_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let p = std::env::temp_dir().join(format!("esdn-key-{:x}", rand::random::<u64>()));
+        std::fs::write(&p, b"old").unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
+        write_private(&p, b"secret").unwrap();
+        assert_eq!(std::fs::read(&p).unwrap(), b"secret");
+        assert_eq!(
+            std::fs::metadata(&p).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        std::fs::remove_file(p).unwrap();
     }
 }

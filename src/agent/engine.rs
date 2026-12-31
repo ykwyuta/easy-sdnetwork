@@ -40,6 +40,17 @@ const HEARTBEAT: Duration = Duration::from_secs(2);
 const CALLME_EVERY: Duration = Duration::from_secs(5);
 const ACTIVE_FOR: Duration = Duration::from_secs(60);
 const CONNTRACK_TTL: Duration = Duration::from_secs(300);
+/// Upper bound on tracked connections, so a peer cannot grow the table
+/// without limit by opening flows.
+const MAX_CONNTRACK: usize = 65536;
+/// How long the rest of a fragmented datagram may trail its first fragment.
+const FRAGMENT_TTL: Duration = Duration::from_secs(30);
+const MAX_FRAGMENTED_DATAGRAMS: usize = 4096;
+/// A peer's CallMeMaybe starts at most one probe round per interval.
+const CALLME_MIN_INTERVAL: Duration = Duration::from_secs(1);
+
+/// A fragmented datagram: (peer, src, dst, protocol, IP id).
+type FragKey = (Key, Ipv4Addr, Ipv4Addr, u8, u16);
 const MAX_QUEUE: usize = 128;
 const MAX_CANDIDATES: usize = 16;
 
@@ -129,6 +140,8 @@ struct Peer {
     best: Option<SocketAddr>,
     last_heartbeat: Option<Instant>,
     last_callme: Option<Instant>,
+    /// When the peer's last CallMeMaybe was acted on.
+    last_callme_rx: Option<Instant>,
     active_until: Option<Instant>,
     last_handshake: Option<SystemTime>,
     rx_bytes: u64,
@@ -148,6 +161,7 @@ impl Peer {
             best: None,
             last_heartbeat: None,
             last_callme: None,
+            last_callme_rx: None,
             active_until: None,
             last_handshake: None,
             rx_bytes: 0,
@@ -246,6 +260,9 @@ pub struct Engine {
     requested_exit: Option<String>,
     exit: Option<Key>,
     conntrack: HashMap<(Key, FlowKey), Instant>,
+    /// Fragmented IPv4 datagrams whose first fragment passed the filter:
+    /// (peer, src, dst, proto, id) → (when, transport header length).
+    frags: HashMap<FragKey, (Instant, u16)>,
     pings: HashMap<u64, PendingPing>,
     // endpoint discovery
     probes: Vec<StunProbe>,
@@ -328,6 +345,7 @@ impl Engine {
             requested_exit,
             exit: None,
             conntrack: HashMap::new(),
+            frags: HashMap::new(),
             pings: HashMap::new(),
             probes,
             local_eps: Vec::new(),
@@ -828,13 +846,28 @@ impl Engine {
             }
             Inner::Pong { tx, .. } => self.on_pong(key, tx, path),
             Inner::CallMeMaybe { endpoints } => {
+                let now = Instant::now();
                 let peer = self.peers.get_mut(&key).unwrap();
-                for e in endpoints.into_iter().take(MAX_CANDIDATES) {
+                // a peer may not use us to spray pings: one probe round per
+                // CALLME_MIN_INTERVAL, only at plausible unicast endpoints
+                if peer
+                    .last_callme_rx
+                    .is_some_and(|t| now.duration_since(t) < CALLME_MIN_INTERVAL)
+                {
+                    return;
+                }
+                peer.last_callme_rx = Some(now);
+                for e in endpoints
+                    .into_iter()
+                    .map(canonical)
+                    .filter(|e| probe_target(*e))
+                    .take(MAX_CANDIDATES)
+                {
                     if peer.paths.len() < MAX_CANDIDATES {
-                        peer.paths.entry(canonical(e)).or_default();
+                        peer.paths.entry(e).or_default();
                     }
                 }
-                peer.active_until = Some(Instant::now() + ACTIVE_FOR);
+                peer.active_until = Some(now + ACTIVE_FOR);
                 debug!("{} から CallMeMaybe: 直接経路を探索", peer.info.name);
                 self.heartbeat(key, true);
             }
@@ -872,9 +905,56 @@ impl Engine {
     }
 
     fn on_inbound(&mut self, from: Key, pkt: Vec<u8>) {
+        if let Some(f) = wire::ipv4_fragment(&pkt) {
+            return self.on_inbound_fragment(from, pkt, f);
+        }
         let Some(p) = wire::decode_ip(&pkt) else {
             return;
         };
+        if self.inbound_allowed(from, p) {
+            let _ = self.dev_tx.try_send(pkt);
+        }
+    }
+
+    /// IPv4 fragments. The device (kernel) reassembles them, so the filter
+    /// must not see them as port-less packets: the first fragment is judged
+    /// on its transport header like a whole packet, and later fragments pass
+    /// only as part of a datagram whose first fragment passed. A later
+    /// fragment may not reach back into the transport header (overlap), and a
+    /// first fragment too short to hold the header is dropped.
+    fn on_inbound_fragment(&mut self, from: Key, pkt: Vec<u8>, f: wire::Ipv4Fragment) {
+        let key = (from, f.src, f.dst, f.proto, f.id);
+        let ok = if f.offset == 0 {
+            let Some((head, header_len)) = f.head else {
+                debug!("短すぎる先頭フラグメントを破棄: {} → {}", f.src, f.dst);
+                return;
+            };
+            let p = wire::IpPacket {
+                src: f.src.into(),
+                dst: f.dst.into(),
+                payload: head,
+            };
+            let ok = self.inbound_allowed(from, p);
+            if ok && (self.frags.len() < MAX_FRAGMENTED_DATAGRAMS || self.frags.contains_key(&key))
+            {
+                self.frags.insert(key, (Instant::now(), header_len));
+            }
+            ok
+        } else {
+            self.frags.get(&key).is_some_and(|&(t, header_len)| {
+                t.elapsed() < FRAGMENT_TTL && f.offset >= header_len
+            })
+        };
+        if ok {
+            let _ = self.dev_tx.try_send(pkt);
+        } else {
+            debug!("フラグメントを拒否: {} → {} id={}", f.src, f.dst, f.id);
+        }
+    }
+
+    /// Cryptokey routing, connection tracking and the ACL for one inbound
+    /// packet (or the head of a fragmented one).
+    fn inbound_allowed(&mut self, from: Key, p: wire::IpPacket) -> bool {
         let (src, dst) = (p.src, p.dst);
         let peer = &self.peers[&from];
         let flow = p.flow_key();
@@ -890,23 +970,32 @@ impl Engine {
             self.exit == Some(from) && reply && crate::ipv6::exit_destination(src, self.prefix);
         if !source_allowed && !exit_reply {
             debug!("{} からの送信元 {src} は許可されていません", peer.info.name);
-            return;
+            return false;
         }
         let ok = reply
-            || match src {
-                IpAddr::V4(_) => {
-                    wire::decode_ipv4(&pkt).is_some_and(|p| self.filter.evaluate(&p).0)
+            || match (src, dst) {
+                (IpAddr::V4(s), IpAddr::V4(d)) => {
+                    let v4 = netsim_core::packet::Ipv4Packet::new(s, d, p.payload);
+                    self.filter.evaluate(&v4).0
                 }
-                IpAddr::V6(_) => self.filter6.iter().any(|r| r.matches(&p)),
+                (IpAddr::V6(_), IpAddr::V6(_)) => self.filter6.iter().any(|r| r.matches(&p)),
+                _ => false,
             };
-        if ok {
-            if let Some(k) = flow {
-                // remember allowed inbound flows too so our replies pass
-                self.conntrack.insert((from, k), Instant::now());
-            }
-            let _ = self.dev_tx.try_send(pkt);
-        } else {
+        if !ok {
             debug!("ACL で拒否: {src} → {dst}");
+            return false;
+        }
+        if let Some(k) = flow {
+            // remember allowed inbound flows too so our replies pass
+            self.track(from, k);
+        }
+        true
+    }
+
+    fn track(&mut self, peer: Key, flow: FlowKey) {
+        let key = (peer, flow);
+        if self.conntrack.len() < MAX_CONNTRACK || self.conntrack.contains_key(&key) {
+            self.conntrack.insert(key, Instant::now());
         }
     }
 
@@ -925,7 +1014,7 @@ impl Engine {
         if let Some(p) = wire::decode_ip(&pkt)
             && let Some(k) = p.flow_key()
         {
-            self.conntrack.insert((key, k), Instant::now());
+            self.track(key, k);
         }
         self.send_ip(key, pkt);
     }
@@ -1208,6 +1297,8 @@ impl Engine {
             self.last_gc = now;
             self.conntrack
                 .retain(|_, t| now.duration_since(*t) < CONNTRACK_TTL);
+            self.frags
+                .retain(|_, (t, _)| now.duration_since(*t) < FRAGMENT_TTL);
         }
     }
 
@@ -1261,6 +1352,21 @@ impl Peer {
 }
 
 /// IPv4-mapped IPv6 → IPv4, so addresses compare equal.
+/// Whether an endpoint a peer told us about may be probed: one unicast host
+/// with a port, not a broadcast or multicast group.
+fn probe_target(a: SocketAddr) -> bool {
+    a.port() != 0
+        && match a.ip() {
+            IpAddr::V4(ip) => {
+                !(ip.is_unspecified()
+                    || ip.is_multicast()
+                    || ip.is_broadcast()
+                    || ip.octets()[0] == 0)
+            }
+            IpAddr::V6(ip) => !(ip.is_unspecified() || ip.is_multicast()),
+        }
+}
+
 pub fn canonical(a: SocketAddr) -> SocketAddr {
     match a.ip() {
         IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
@@ -1268,5 +1374,210 @@ pub fn canonical(a: SocketAddr) -> SocketAddr {
             None => a,
         },
         _ => a,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use netsim_core::acl::{AclAction, AclProto, AclRule};
+    use netsim_core::packet::{IpPayload, Ipv4Packet, TcpFlags, TcpSegment};
+    use std::sync::Mutex;
+
+    const ME: Ipv4Addr = Ipv4Addr::new(100, 64, 0, 1);
+    const PEER: Ipv4Addr = Ipv4Addr::new(100, 64, 0, 2);
+
+    fn info(key: Key, name: &str, ip: Ipv4Addr) -> PeerInfo {
+        PeerInfo {
+            key,
+            name: name.into(),
+            fqdn: format!("{name}.esdn"),
+            ip,
+            ip6: None,
+            exit: false,
+            endpoints: vec![],
+            routes: vec![],
+            tags: vec![],
+            os: "test".into(),
+            online: true,
+            last_seen: 0,
+            key_expires: None,
+        }
+    }
+
+    /// An engine whose filter lets PEER reach ME on TCP port 80 only, and
+    /// the receiver of what it hands to the device.
+    async fn engine() -> (Engine, Key, mpsc::Receiver<Vec<u8>>) {
+        let kp = KeyPair::generate();
+        let peer = KeyPair::generate().public;
+        let udp = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let (ctl_out, _ctl_out_rx) = mpsc::channel(16);
+        let (_ctl_in_tx, ctl_in) = mpsc::channel(16);
+        let (dev_tx, dev_out) = mpsc::channel(16);
+        let (_dev_in, dev_rx) = mpsc::channel(16);
+        let (_cmd, cmd_rx) = mpsc::channel(16);
+        let (netmap_tx, _) = watch::channel(None);
+        let io = EngineIo {
+            udp,
+            ctl_out,
+            ctl_in,
+            dev_tx,
+            dev_rx,
+            cmd_rx,
+            netmap_tx,
+        };
+        let shared = Arc::new(Shared {
+            st: Mutex::new(Status {
+                connected: true,
+                control: String::new(),
+                name: String::new(),
+                fqdn: String::new(),
+                ip: None,
+                ip6: None,
+                exit_node: None,
+                key_expires: None,
+                key: kp.public,
+                mode: "test".into(),
+                endpoints: vec![],
+                peers: vec![],
+                pending_routes: vec![],
+                socks5: None,
+                dns: None,
+                message: None,
+            }),
+        });
+        let mut e = Engine::new(kp.clone(), &io, shared, true, vec![], vec![], None);
+        e.apply_netmap(NetMap {
+            me: info(kp.public, "me", ME),
+            peers: vec![info(peer, "peer", PEER)],
+            domain: "esdn".into(),
+            prefix: Ipv4Cidr::new(Ipv4Addr::new(100, 64, 0, 0), 10),
+            packet_filter: vec![AclRule {
+                action: AclAction::Permit,
+                proto: AclProto::Tcp,
+                src: Ipv4Cidr::new(PEER, 32),
+                dst: Ipv4Cidr::new(ME, 32),
+                dst_ports: Some((80, 80)),
+            }],
+            packet_filter6: vec![],
+            pending_routes: vec![],
+        });
+        (e, peer, dev_out)
+    }
+
+    fn syn(port: u16) -> Ipv4Packet {
+        let mut p = Ipv4Packet::new(
+            PEER,
+            ME,
+            IpPayload::Tcp(TcpSegment {
+                src_port: 40000,
+                dst_port: port,
+                seq: 1,
+                ack: 0,
+                flags: TcpFlags(TcpFlags::SYN),
+                window: 65535,
+                mss: None,
+                payload: vec![7; 200],
+            }),
+        );
+        p.id = 4242;
+        p.df = false;
+        p
+    }
+
+    fn delivered(rx: &mut mpsc::Receiver<Vec<u8>>) -> usize {
+        let mut n = 0;
+        while rx.try_recv().is_ok() {
+            n += 1;
+        }
+        n
+    }
+
+    #[test]
+    fn only_unicast_endpoints_are_probed() {
+        let ok = |s: &str| probe_target(s.parse().unwrap());
+        assert!(ok("198.51.100.7:41641"));
+        assert!(ok("[2001:db8::1]:41641"));
+        for bad in [
+            "255.255.255.255:9",
+            "224.0.0.251:5353",
+            "0.0.0.0:41641",
+            "198.51.100.7:0",
+            "[ff02::1]:9",
+        ] {
+            assert!(!ok(bad), "{bad}");
+        }
+    }
+
+    #[tokio::test]
+    async fn fragments_cannot_dodge_the_port_filter() {
+        let (mut e, peer, mut rx) = engine().await;
+        // whole packets: the filter works
+        e.on_inbound(peer, syn(80).encode());
+        e.on_inbound(peer, syn(22).encode());
+        assert_eq!(delivered(&mut rx), 1);
+
+        // a SYN to a blocked port split into fragments stays blocked
+        let frags = syn(22).fragment(68);
+        assert!(frags.len() > 1);
+        for f in &frags {
+            e.on_inbound(peer, f.encode());
+        }
+        assert_eq!(delivered(&mut rx), 0, "fragmented SYN to :22 got through");
+
+        // fragments of an allowed packet still pass, all of them
+        let mut ok = syn(80);
+        ok.id = 4243;
+        let frags = ok.fragment(68);
+        for f in &frags {
+            e.on_inbound(peer, f.encode());
+        }
+        assert_eq!(delivered(&mut rx), frags.len());
+    }
+
+    #[tokio::test]
+    async fn tiny_and_overlapping_fragments_are_dropped() {
+        let (mut e, peer, mut rx) = engine().await;
+        let whole = syn(22).encode();
+        let ihl = 20;
+        let fragment = |offset: usize, more: bool, data: &[u8]| {
+            let mut b = whole[..ihl].to_vec();
+            b.extend_from_slice(data);
+            let total = b.len() as u16;
+            b[2..4].copy_from_slice(&total.to_be_bytes());
+            let flags = (offset as u16 / 8) | if more { 0x2000 } else { 0 };
+            b[6..8].copy_from_slice(&flags.to_be_bytes());
+            b
+        };
+        let tcp = &whole[ihl..];
+        // first fragment with only 8 bytes of the TCP header: no ports to judge
+        e.on_inbound(peer, fragment(0, true, &tcp[..8]));
+        e.on_inbound(peer, fragment(8, false, &tcp[8..]));
+        assert_eq!(delivered(&mut rx), 0);
+
+        // allowed head (port 80), then a fragment at offset 0..20 rewriting
+        // the header to port 22 is refused; one after the header passes
+        let mut head = syn(80);
+        head.id = 99;
+        let head = head.encode();
+        let h80 = fragment(0, true, &head[ihl..ihl + 24]);
+        let mut h80 = h80;
+        h80[4..6].copy_from_slice(&99u16.to_be_bytes());
+        e.on_inbound(peer, h80);
+        assert_eq!(delivered(&mut rx), 1);
+        let mut overlap = fragment(16, true, &tcp[16..40]);
+        overlap[4..6].copy_from_slice(&99u16.to_be_bytes());
+        e.on_inbound(peer, overlap);
+        assert_eq!(delivered(&mut rx), 0, "overlapping fragment accepted");
+        let mut tail = fragment(24, false, &tcp[24..]);
+        tail[4..6].copy_from_slice(&99u16.to_be_bytes());
+        e.on_inbound(peer, tail);
+        assert_eq!(delivered(&mut rx), 1);
+
+        // a trailing fragment with no accepted head is dropped
+        let mut stray = fragment(24, false, &tcp[24..]);
+        stray[4..6].copy_from_slice(&7u16.to_be_bytes());
+        e.on_inbound(peer, stray);
+        assert_eq!(delivered(&mut rx), 0);
     }
 }

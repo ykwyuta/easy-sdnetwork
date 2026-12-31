@@ -22,6 +22,7 @@ pub struct SecureRead<T> {
     t: Arc<StatelessTransportState>,
     nonce: u64,
     buf: Vec<u8>,
+    max: usize,
 }
 
 pub struct SecureWrite<T> {
@@ -98,6 +99,7 @@ fn split<T: AsyncRead + AsyncWrite>(
             t: t.clone(),
             nonce: 0,
             buf: vec![0; MAX_FRAME],
+            max: MAX_MESSAGE,
         },
         SecureWrite {
             w,
@@ -109,6 +111,11 @@ fn split<T: AsyncRead + AsyncWrite>(
 }
 
 impl<T: AsyncRead> SecureRead<T> {
+    /// Refuse messages larger than `max` bytes (default 32 MiB).
+    pub fn set_max_message(&mut self, max: usize) {
+        self.max = max.min(MAX_MESSAGE);
+    }
+
     pub async fn recv(&mut self) -> Result<Vec<u8>> {
         let mut msg = Vec::new();
         loop {
@@ -122,7 +129,7 @@ impl<T: AsyncRead> SecureRead<T> {
                 bail!("空のメッセージ");
             }
             msg.extend_from_slice(&self.buf[1..n]);
-            if msg.len() > MAX_MESSAGE {
+            if msg.len() > self.max {
                 bail!("メッセージが大きすぎます");
             }
             if self.buf[0] == 0 {
@@ -200,5 +207,24 @@ mod tests {
             let _ = server(b, &srv).await;
         });
         assert!(client(a, &cli, &other.public).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn oversized_messages_are_refused() {
+        let srv = KeyPair::generate();
+        let cli = KeyPair::generate();
+        let (a, b) = tokio::io::duplex(1 << 20);
+        let spub = srv.public;
+        let h = tokio::spawn(async move {
+            let (_, mut r, _w) = server(b, &srv).await.unwrap();
+            r.set_max_message(100_000);
+            (r.recv().await.map(|m| m.len()), r.recv().await.is_err())
+        });
+        let (_r, mut w) = client(a, &cli, &spub).await.unwrap();
+        w.send(&[1; 100_000]).await.unwrap();
+        w.send(&[2; 100_001]).await.unwrap();
+        let (first, second_refused) = h.await.unwrap();
+        assert_eq!(first.unwrap(), 100_000);
+        assert!(second_refused);
     }
 }

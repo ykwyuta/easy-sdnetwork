@@ -104,6 +104,9 @@ enum AdminCmd {
         /// 有効期限 (時間)
         #[arg(long, default_value_t = 24)]
         expiry: u64,
+        /// 参加するノードに付ける名前 (確定名。ACL でノード名として参照できる)。使い捨てキーになる
+        #[arg(long, conflicts_with = "reusable")]
+        name: Option<String>,
         /// 参加コマンドに表示するサーバのアドレス (host:port)
         #[arg(long)]
         control: Option<String>,
@@ -283,6 +286,12 @@ async fn run(cmd: Cmd) -> Result<()> {
                 cfg.admin = a;
             }
             cfg.policy_path = policy;
+            let domain = domain.trim_end_matches('.').to_ascii_lowercase();
+            if !esdn::proto::valid_domain(&domain) {
+                bail!(
+                    "--domain {domain:?} は DNS ドメインとして不正です (英数字とハイフンのラベルを . でつなげてください)"
+                );
+            }
             cfg.domain = domain;
             cfg.prefix = prefix.net();
             cfg.node_key_hours = node_key_hours;
@@ -363,11 +372,13 @@ async fn admin_cmd(admin: SocketAddr, cmd: AdminCmd) -> Result<()> {
             reusable,
             tags,
             expiry,
+            name,
             ..
         } => AdminReq::CreateAuthKey {
             reusable: *reusable,
             tags: tags.clone(),
             expiry_hours: Some(*expiry),
+            name: name.clone(),
         },
         AdminCmd::Authkeys => AdminReq::AuthKeys,
         AdminCmd::Delete { node } => AdminReq::DeleteNode { node: node.clone() },
@@ -408,10 +419,21 @@ async fn admin_cmd(admin: SocketAddr, cmd: AdminCmd) -> Result<()> {
                         })
                         .unwrap_or_default()
                 };
+                // `?` marks a name the node picked itself: ACL name
+                // selectors ignore it until `esdn admin rename` confirms it
+                let name = format!(
+                    "{}{}",
+                    n["name"].as_str().unwrap_or(""),
+                    if n["name_confirmed"].as_bool() == Some(false) {
+                        "?"
+                    } else {
+                        ""
+                    }
+                );
                 println!(
                     "{:<16} {:<20} {:<8} {:<8} {}{}{}",
                     n["ip"].as_str().unwrap_or(""),
-                    n["name"].as_str().unwrap_or(""),
+                    name,
                     n["os"].as_str().unwrap_or(""),
                     if n["online"].as_bool() == Some(true) {
                         "online"
@@ -549,12 +571,7 @@ async fn up(a: UpArgs) -> Result<()> {
     if let Some(d) = state_path.parent() {
         std::fs::create_dir_all(d).ok();
     }
-    std::fs::write(&state_path, serde_json::to_vec_pretty(&st)?)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&state_path, std::fs::Permissions::from_mode(0o600)).ok();
-    }
+    esdn::keys::write_private(&state_path, &serde_json::to_vec_pretty(&st)?)?;
     let s = agent.status().await?;
     println!(
         "参加しました: {} ({})",

@@ -150,6 +150,7 @@ mstsc /v:pc2.esdn
 * **Windows では [Wintun](https://www.wintun.net/) ドライバを使います。** WireGuard 公式と同じドライバで、インストールは不要です。
   CI の成果物 `esdn-windows-x64` には `wintun.dll` が同梱されています。自分でビルドした場合は wintun.net の zip から
   `bin/amd64/wintun.dll` (ARM64 なら `bin/arm64/`) を `esdn.exe` と同じフォルダに置いてください。
+  `wintun.dll` は `esdn.exe` と同じフォルダか `System32` からだけ読み込みます (カレントディレクトリや PATH は探しません)。
 * Windows の新しいアダプタは「パブリック ネットワーク」に分類されるため、ピアから自分の PC のサービス (RDP・共有フォルダなど) へ
   接続させたい場合は、そのアダプタをプライベートにするか、ファイアウォールで許可してください
   (`Set-NetConnectionProfile -InterfaceAlias esdn0 -NetworkCategory Private`)。自分からピアへの接続は設定不要です。
@@ -194,7 +195,8 @@ esdn admin approve <ノード名> 192.168.1.0/24
 ```
 
 他のノードからは `192.168.1.x` がそのノード経由で届きます。
-ユーザ空間モードの経路ノードは TCP を実際の宛先へ中継します。
+ユーザ空間モードの経路ノードは TCP を実際の宛先へ中継します。経路に含まれていても、経路ノード自身の
+ループバック (`127.0.0.0/8`) とリンクローカル (`169.254.0.0/16`、クラウドのメタデータを含む) には中継しません。
 TUN モードの経路ノードでは IP 転送 (`sysctl net.ipv4.ip_forward=1`) と、必要に応じて
 `iptables -t nat -A POSTROUTING -s 100.64.0.0/10 -o eth0 -j MASQUERADE` を設定してください。
 
@@ -256,6 +258,12 @@ esdn control --policy policy.json
 * セレクタ: `*` / ノード名 / `tag:xxx` / `group:xxx` / IP アドレス・CIDR。宛先は `セレクタ:ポート` (`*`, `22`, `80,443`, `8000-8099`)。IPv6 のリテラルは `[fd31:6573:646e:1::/64]:443` のように括弧で囲みます
 * 書かれていない通信は拒否 (暗黙の deny)。ポリシーファイルを指定しなければ全許可
 * タグは認証キー発行時に付与 (`esdn admin authkey --tag tag:web`) または `esdn admin tag <node> tag:web`
+* **ノード名のセレクタ (と autoApprovers) は、管理者が確定させた名前にだけ一致します。** ホスト名はノードが自分で名乗るため、
+  そのままでは認証キーを持つ誰でも `alice-laptop` を名乗って権限を引き継げてしまうからです。名前は次のどちらかで確定します。
+  * `esdn admin authkey --name alice-laptop` で発行したキー (使い捨て) で参加させる。参加したノードはその名前になります
+  * 参加済みのノードを `esdn admin rename <node> <name>` で改名する (同じ名前への改名でも確定します)
+
+  `esdn admin nodes` では未確定の名前に `?` が付きます。権限はなるべくタグで与えてください
 * `//` コメントと末尾カンマが使えます。保存すると 2 秒以内に全ノードへ反映されます
 * 例: [`examples/policy.json`](examples/policy.json)
 
@@ -296,11 +304,11 @@ esdn up --nat-pmp 192.168.1.1
 | コマンド | 内容 |
 |---|---|
 | `esdn admin nodes` | ノード一覧 (オンライン状態・タグ・経路) |
-| `esdn admin authkey [--reusable] [--tag tag:x] [--expiry 24]` | 認証キー発行と参加コマンドの表示 |
+| `esdn admin authkey [--reusable] [--tag tag:x] [--expiry 24] [--name <name>]` | 認証キー発行と参加コマンドの表示 (`--name` は名前を確定させる使い捨てキー) |
 | `esdn admin authkeys` | 有効な認証キー |
 | `esdn admin delete <node>` | ノードを削除 (接続中なら切断) |
 | `esdn admin approve <node> <cidr...>` | サブネット経路の承認 |
-| `esdn admin tag <node> <tag...>` / `rename <node> <name>` | タグ / 名前の変更 |
+| `esdn admin tag <node> <tag...>` / `rename <node> <name>` | タグ / 名前の変更 (改名した名前は ACL で使える確定名になる) |
 | `esdn status` / `esdn ping <peer>` / `esdn logout` | ノード側 |
 
 管理 Web 画面 (`http://127.0.0.1:7444/`) でもノード一覧・経路承認・削除・認証キー発行ができます。
@@ -373,3 +381,6 @@ scripts/windows-tun-test.ps1  Windows TUN (Wintun) の検証
 * サブネットの経路広告と専用 IP のプライベートエンドポイントは IPv4 です。プライベートエンドポイントは TCP を中継します。
 * 出口ノードが対象にするのはユーザ空間の TCP・UDP 中継です。ユーザアカウント / SSO 連携は未実装です。
 * リレーはコーディネーションサーバに内蔵されています (サーバは通信内容は読めませんが、誰と誰が通信しているかは分かります)。
+* 管理 API (`127.0.0.1:7444`) とノードのローカル API (`127.0.0.1:41112`) は、同じ PC のローカルプロセスなら誰でも使えます。
+  複数ユーザが使うマシンでは、管理 API を動かすユーザとマシンを限定してください。
+* IPv4 フラグメントは、先頭フラグメントが ACL を通ったデータグラムの残りだけを受け付けます。先頭より先に届いた後続フラグメントは捨てます。

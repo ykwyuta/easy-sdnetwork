@@ -22,7 +22,7 @@ use netsim_core::Ipv4Cidr;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashMap;
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -87,6 +87,15 @@ pub struct NodeRec {
     pub advertise_exit: bool,
     #[serde(default)]
     pub approved_exit: bool,
+    /// The name was set by the admin, not picked by the node itself; only
+    /// then may policy name selectors match it. State files from before
+    /// this field existed keep their names trusted.
+    #[serde(default = "yes")]
+    pub name_confirmed: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 impl NodeRec {
@@ -108,6 +117,9 @@ pub struct AuthKeyRec {
     pub expires: u64,
     #[serde(default)]
     pub used: bool,
+    /// Confirmed node name for the node that joins with this key.
+    #[serde(default)]
+    pub name: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -121,7 +133,7 @@ pub struct PersistState {
 
 struct Conn {
     id: u64,
-    ctl: mpsc::UnboundedSender<Vec<u8>>,
+    ctl: mpsc::Sender<Vec<u8>>,
     relay: mpsc::Sender<Vec<u8>>,
     last_map: Option<NetMap>,
 }
@@ -140,6 +152,54 @@ pub struct ControlServer {
     inner: Mutex<Inner>,
 }
 
+/// Control messages (network maps) waiting for one node's connection.
+const CTL_QUEUE: usize = 16;
+/// Largest message a node may send to the server.
+const MAX_CLIENT_MESSAGE: usize = 256 << 10;
+/// Connections still in the handshake / login phase: in total and per IP.
+const MAX_PENDING: usize = 256;
+const MAX_PENDING_PER_IP: usize = 16;
+
+/// Counts connections that have not logged in yet.
+#[derive(Clone, Default)]
+struct Pending(Arc<Mutex<HashMap<IpAddr, usize>>>);
+
+struct PendingGuard {
+    pending: Pending,
+    ip: IpAddr,
+}
+
+impl Pending {
+    fn enter(&self, ip: IpAddr) -> Option<PendingGuard> {
+        let mut m = self.0.lock().unwrap();
+        let total: usize = m.values().sum();
+        let mine = m.entry(ip).or_insert(0);
+        if total >= MAX_PENDING || *mine >= MAX_PENDING_PER_IP {
+            if *mine == 0 {
+                m.remove(&ip);
+            }
+            return None;
+        }
+        *mine += 1;
+        Some(PendingGuard {
+            pending: self.clone(),
+            ip,
+        })
+    }
+}
+
+impl Drop for PendingGuard {
+    fn drop(&mut self) {
+        let mut m = self.pending.0.lock().unwrap();
+        if let Some(n) = m.get_mut(&self.ip) {
+            *n -= 1;
+            if *n == 0 {
+                m.remove(&self.ip);
+            }
+        }
+    }
+}
+
 pub fn now_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -151,6 +211,12 @@ fn random_token(prefix: &str) -> String {
     let b: [u8; 24] = rand::random();
     let hex: String = b.iter().map(|x| format!("{x:02x}")).collect();
     format!("{prefix}{hex}")
+}
+
+/// Compare secrets without an early exit on the first differing byte.
+fn secret_eq(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
 /// Turn a hostname into a DNS label.
@@ -262,12 +328,19 @@ impl ControlServer {
         tokio::spawn(async move { me.admin_loop(admin).await });
         let me = self.clone();
         tokio::spawn(async move { me.housekeeping().await });
+        let pending = Pending::default();
         loop {
             let (s, addr) = tcp.accept().await?;
+            // anyone can complete the Noise handshake, so bound what
+            // connections that have not logged in yet may hold
+            let Some(guard) = pending.enter(addr.ip()) else {
+                debug!("{addr}: ログイン前の接続が多すぎるため拒否");
+                continue;
+            };
             s.set_nodelay(true).ok();
             let me = self.clone();
             tokio::spawn(async move {
-                if let Err(e) = me.handle_conn(s, addr).await {
+                if let Err(e) = me.handle_conn(s, addr, guard).await {
                     debug!("接続 {addr} 終了: {e:#}");
                 }
             });
@@ -338,7 +411,9 @@ impl ControlServer {
         }
         for key in expired {
             if let Some(connection) = g.conns.remove(&key) {
-                let _ = connection.ctl.send(proto::json_frame(&ServerMsg::Removed));
+                let _ = connection
+                    .ctl
+                    .try_send(proto::json_frame(&ServerMsg::Removed));
             }
         }
         drop(g);
@@ -352,12 +427,19 @@ impl ControlServer {
         }
     }
 
-    async fn handle_conn(self: Arc<Self>, s: TcpStream, addr: SocketAddr) -> Result<()> {
+    async fn handle_conn(
+        self: Arc<Self>,
+        s: TcpStream,
+        addr: SocketAddr,
+        pending: PendingGuard,
+    ) -> Result<()> {
         let kp = self.inner.lock().unwrap().st.server_key.clone();
         let (node_key, mut r, mut w) =
             tokio::time::timeout(Duration::from_secs(10), secure::server(s, &kp))
                 .await
                 .context("ハンドシェイクのタイムアウト")??;
+        // nodes only send small messages (login, endpoints, relayed packets)
+        r.set_max_message(MAX_CLIENT_MESSAGE);
         let first = tokio::time::timeout(Duration::from_secs(10), r.recv())
             .await
             .context("ログインのタイムアウト")??;
@@ -373,7 +455,8 @@ impl ControlServer {
             w.shutdown().await;
             bail!("ログイン拒否 {}: {e:#}", node_key.short());
         }
-        let (ctl_tx, mut ctl_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        drop(pending);
+        let (ctl_tx, mut ctl_rx) = mpsc::channel::<Vec<u8>>(CTL_QUEUE);
         let (relay_tx, mut relay_rx) = mpsc::channel::<Vec<u8>>(2048);
         let id = {
             let mut g = self.inner.lock().unwrap();
@@ -495,7 +578,7 @@ impl ControlServer {
         let Some(ak) = auth_key else {
             bail!("未登録のノードです。--auth-key を指定してください")
         };
-        let Some(rec) = g.st.auth_keys.iter_mut().find(|k| k.key == ak) else {
+        let Some(rec) = g.st.auth_keys.iter().find(|k| secret_eq(&k.key, &ak)) else {
             bail!("認証キーが無効です")
         };
         if rec.expires <= now {
@@ -504,12 +587,23 @@ impl ControlServer {
         if rec.used && !rec.reusable {
             bail!("この認証キーは使用済みです (使い捨て)");
         }
-        rec.used = true;
         let tags = rec.tags.clone();
+        let fixed_name = rec.name.clone();
+        let (name, name_confirmed) = match fixed_name {
+            Some(name) => {
+                if g.st.nodes.iter().any(|n| n.name == name) {
+                    bail!("認証キーに指定された名前 {name} は使用中です");
+                }
+                (name, true)
+            }
+            None => (unique_name(&sanitize_name(&hostname), &g.st.nodes), false),
+        };
         let ip = alloc_ip(&self.cfg.prefix, &g.st.nodes)
             .context("割り当て可能なアドレスがありません")?;
-        let name = unique_name(&sanitize_name(&hostname), &g.st.nodes);
-        info!("新しいノードを登録: {name} {ip} tags={tags:?}");
+        if let Some(rec) = g.st.auth_keys.iter_mut().find(|k| k.key == ak) {
+            rec.used = true;
+        }
+        info!("新しいノードを登録: {name} {ip} tags={tags:?} name_confirmed={name_confirmed}");
         g.st.nodes.push(NodeRec {
             key: *key,
             name,
@@ -527,6 +621,7 @@ impl ControlServer {
             ipv6,
             advertise_exit,
             approved_exit: false,
+            name_confirmed,
         });
         self.save_now(&mut g);
         Ok(())
@@ -538,6 +633,7 @@ impl ControlServer {
         }
         let facts = NodeFacts {
             name: n.name.clone(),
+            name_confirmed: n.name_confirmed,
             ip: n.ip,
             tags: n.tags.clone(),
             routes: vec![],
@@ -602,6 +698,7 @@ impl ControlServer {
                     }
                     NodeFacts {
                         name: n.name.clone(),
+                        name_confirmed: n.name_confirmed,
                         ip: n.ip,
                         tags: n.tags.clone(),
                         routes,
@@ -677,13 +774,27 @@ impl ControlServer {
     pub fn broadcast(&self) {
         let mut g = self.inner.lock().unwrap();
         let maps = self.netmaps(&g);
+        let mut stuck = Vec::new();
         for (k, m) in maps {
             if let Some(c) = g.conns.get_mut(&k)
                 && c.last_map.as_ref() != Some(&m)
             {
-                let _ = c.ctl.send(proto::json_frame(&ServerMsg::NetMap(m.clone())));
-                c.last_map = Some(m);
+                match c
+                    .ctl
+                    .try_send(proto::json_frame(&ServerMsg::NetMap(m.clone())))
+                {
+                    Ok(()) => c.last_map = Some(m),
+                    // a node that does not read its maps must not make the
+                    // server queue them without bound: drop the connection
+                    // (its writer ends) and let it reconnect
+                    Err(mpsc::error::TrySendError::Full(_)) => stuck.push(k),
+                    Err(mpsc::error::TrySendError::Closed(_)) => {}
+                }
             }
+        }
+        for k in stuck {
+            warn!("{} が制御メッセージを受け取らないため切断します", k.short());
+            g.conns.remove(&k);
         }
     }
 
@@ -720,7 +831,7 @@ impl ControlServer {
                     .zip(Self::published_routes(&g))
                     .map(|(n, routes)| {
                         json!({
-                            "name": n.name, "ip": n.ip.to_string(), "key": n.key.to_string(), "hostname": n.hostname,
+                            "name": n.name, "name_confirmed": n.name_confirmed, "ip": n.ip.to_string(), "key": n.key.to_string(), "hostname": n.hostname,
                             "os": n.os, "tags": n.tags, "online": g.conns.contains_key(&n.key),
                             "last_seen": n.last_seen, "created": n.created,
                             "key_expires": n.key_expires, "key_expired": n.expired(now_secs()),
@@ -738,7 +849,19 @@ impl ControlServer {
                 reusable,
                 tags,
                 expiry_hours,
+                name,
             } => {
+                let name = name.map(|n| sanitize_name(&n));
+                if name.is_some() && reusable {
+                    bail!(
+                        "名前付きの認証キーは使い捨てにしてください (--reusable と --name は併用できません)"
+                    );
+                }
+                if let Some(name) = &name
+                    && g.st.nodes.iter().any(|n| &n.name == name)
+                {
+                    bail!("名前 {name} は使用中です");
+                }
                 for t in &tags {
                     if !t.starts_with("tag:") {
                         bail!("タグは tag: で始めてください: {t}");
@@ -752,11 +875,12 @@ impl ControlServer {
                     created: now,
                     expires: now + expiry_hours.unwrap_or(24).max(1) * 3600,
                     used: false,
+                    name,
                 };
                 g.st.auth_keys.push(rec.clone());
                 self.save_now(&mut g);
                 json!({
-                    "auth_key": rec.key, "reusable": rec.reusable, "tags": rec.tags, "expires": rec.expires,
+                    "auth_key": rec.key, "reusable": rec.reusable, "tags": rec.tags, "expires": rec.expires, "name": rec.name,
                     "server_key": g.st.server_key.public.to_string(),
                 })
             }
@@ -772,7 +896,7 @@ impl ControlServer {
                 let key = Self::find_node(&mut g, &node)?.key;
                 g.st.nodes.retain(|n| n.key != key);
                 if let Some(c) = g.conns.remove(&key) {
-                    let _ = c.ctl.send(proto::json_frame(&ServerMsg::Removed));
+                    let _ = c.ctl.try_send(proto::json_frame(&ServerMsg::Removed));
                 }
                 self.save_now(&mut g);
                 json!({"deleted": node})
@@ -812,7 +936,9 @@ impl ControlServer {
                 if g.st.nodes.iter().any(|n| n.key != key && n.name == name) {
                     bail!("名前 {name} は使用中です");
                 }
-                Self::find_node(&mut g, &node)?.name = name.clone();
+                let n = Self::find_node(&mut g, &node)?;
+                n.name = name.clone();
+                n.name_confirmed = true;
                 self.save_now(&mut g);
                 json!({"renamed": name})
             }
@@ -838,18 +964,26 @@ impl ControlServer {
     }
 
     async fn admin_conn(self: Arc<Self>, s: TcpStream) -> Result<()> {
+        let port = s.local_addr()?.port();
         let (r, mut w) = s.into_split();
         let mut lines = BufReader::new(r).lines();
         while let Some(line) = lines.next_line().await? {
             if line.starts_with("GET ") || line.starts_with("POST ") {
-                return crate::web::serve_admin(self.clone(), line, lines, w).await;
+                return crate::web::serve_admin(self.clone(), port, line, lines, w).await;
             }
             let resp = match serde_json::from_str::<AdminReq>(&line) {
                 Ok(req) => match self.admin(req) {
                     Ok(v) => json!({"ok": true, "result": v}),
                     Err(e) => json!({"ok": false, "error": format!("{e:#}")}),
                 },
-                Err(e) => json!({"ok": false, "error": format!("不正な要求: {e}")}),
+                Err(e) => {
+                    // Not our protocol (e.g. a browser speaking HTTP with a
+                    // method we do not serve): answer once and hang up, so
+                    // nothing later on the connection is taken as a command.
+                    let resp = json!({"ok": false, "error": format!("不正な要求: {e}")});
+                    w.write_all(format!("{resp}\n").as_bytes()).await?;
+                    return Ok(());
+                }
             };
             w.write_all(format!("{resp}\n").as_bytes()).await?;
         }
@@ -859,12 +993,7 @@ impl ControlServer {
 
 fn save_state(path: &PathBuf, st: &PersistState) -> Result<()> {
     let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, serde_json::to_vec_pretty(st)?)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600)).ok();
-    }
+    crate::keys::write_private(&tmp, &serde_json::to_vec_pretty(st)?)?;
     std::fs::rename(&tmp, path)?;
     Ok(())
 }
@@ -928,6 +1057,21 @@ pub async fn admin_request(addr: SocketAddr, req: &AdminReq) -> Result<Value> {
 mod tests {
     use super::*;
     #[test]
+    fn pending_connections_are_bounded() {
+        let p = Pending::default();
+        let a: IpAddr = "192.0.2.1".parse().unwrap();
+        let b: IpAddr = "192.0.2.2".parse().unwrap();
+        let held: Vec<_> = (0..MAX_PENDING_PER_IP)
+            .map(|_| p.enter(a).unwrap())
+            .collect();
+        assert!(p.enter(a).is_none(), "per-IP limit");
+        assert!(p.enter(b).is_some(), "other addresses are unaffected");
+        drop(held);
+        assert!(p.enter(a).is_some(), "released when the guard drops");
+        assert!(p.0.lock().unwrap().is_empty());
+    }
+
+    #[test]
     fn names_and_ips() {
         assert_eq!(sanitize_name("My_Laptop.local"), "my-laptop-local");
         assert_eq!(sanitize_name("--"), "node");
@@ -946,6 +1090,7 @@ mod tests {
                 reusable: true,
                 tags: vec![],
                 expiry_hours: Some(1),
+                name: None,
             })
             .unwrap();
         let login = || ClientMsg::Login {
@@ -960,7 +1105,7 @@ mod tests {
         };
         let key = KeyPair::generate().public;
         server.login(&key, login()).unwrap();
-        let (tx, _rx) = mpsc::unbounded_channel();
+        let (tx, _rx) = mpsc::channel(CTL_QUEUE);
         let (relay, _relay_rx) = mpsc::channel(1);
         {
             let mut inner = server.inner.lock().unwrap();
@@ -988,5 +1133,115 @@ mod tests {
         assert!(!inner.st.nodes[0].exit());
         drop(inner);
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn a_self_chosen_name_does_not_inherit_policy_rules() {
+        let tmp = |what: &str| {
+            std::env::temp_dir().join(format!("esdn-{what}-{:x}.json", rand::random::<u64>()))
+        };
+        let policy = tmp("policy");
+        std::fs::write(
+            &policy,
+            r#"{ "acls": [{ "src": ["alice"], "dst": ["*:22"] }],
+                 "autoApprovers": { "routes": { "10.0.0.0/8": ["alice"] } } }"#,
+        )
+        .unwrap();
+        let state = tmp("names");
+        let mut cfg = ControlConfig::new("127.0.0.1:0".parse().unwrap(), state.clone());
+        cfg.policy_path = Some(policy.clone());
+        let server = ControlServer::open(cfg).unwrap();
+        let key = |name: Option<&str>| {
+            server
+                .admin(AdminReq::CreateAuthKey {
+                    reusable: false,
+                    tags: vec![],
+                    expiry_hours: None,
+                    name: name.map(str::to_owned),
+                })
+                .unwrap()["auth_key"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        let login = |auth: String, hostname: &str| ClientMsg::Login {
+            auth_key: Some(auth),
+            hostname: hostname.into(),
+            os: "test".into(),
+            version: "test".into(),
+            advertise_routes: vec!["10.1.0.0/16".parse().unwrap()],
+            endpoints: vec![],
+            ipv6: false,
+            advertise_exit: false,
+        };
+        let target = KeyPair::generate().public;
+        server.login(&target, login(key(None), "target")).unwrap();
+        let (ctl, _ctl_rx) = mpsc::channel(CTL_QUEUE);
+        let (relay, _relay_rx) = mpsc::channel(1);
+        server.inner.lock().unwrap().conns.insert(
+            target,
+            Conn {
+                id: 1,
+                ctl,
+                relay,
+                last_map: None,
+            },
+        );
+        // someone with an ordinary key calls themselves "alice"
+        let mallory = KeyPair::generate().public;
+        server.login(&mallory, login(key(None), "alice")).unwrap();
+        let rules_for = |server: &ControlServer| {
+            let g = server.inner.lock().unwrap();
+            let maps = server.netmaps(&g);
+            let routes = ControlServer::published_routes(&g);
+            let map = &maps.iter().find(|(k, _)| *k == target).unwrap().1;
+            (map.packet_filter.len(), routes)
+        };
+        let (rules, routes) = rules_for(&server);
+        assert_eq!(rules, 0, "self-named node matched a name selector");
+        assert!(
+            routes.iter().all(|r| r.is_empty()),
+            "route auto-approved by name"
+        );
+
+        // a key issued for the name gives a confirmed name
+        server
+            .admin(AdminReq::DeleteNode {
+                node: "alice".into(),
+            })
+            .unwrap();
+        let named = key(Some("Alice"));
+        let alice = KeyPair::generate().public;
+        server
+            .login(&alice, login(named.clone(), "whatever"))
+            .unwrap();
+        let (rules, routes) = rules_for(&server);
+        assert_eq!(rules, 1);
+        assert_eq!(routes.iter().filter(|r| !r.is_empty()).count(), 1);
+        // and it is single-use
+        assert!(
+            server
+                .login(&KeyPair::generate().public, login(named, "again"))
+                .is_err()
+        );
+
+        // the admin can confirm a self-chosen name by renaming
+        server
+            .admin(AdminReq::DeleteNode {
+                node: "alice".into(),
+            })
+            .unwrap();
+        let other = KeyPair::generate().public;
+        server.login(&other, login(key(None), "alice")).unwrap();
+        assert_eq!(rules_for(&server).0, 0);
+        server
+            .admin(AdminReq::Rename {
+                node: "alice".into(),
+                name: "alice".into(),
+            })
+            .unwrap();
+        assert_eq!(rules_for(&server).0, 1);
+        std::fs::remove_file(state).ok();
+        std::fs::remove_file(policy).ok();
     }
 }

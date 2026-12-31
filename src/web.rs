@@ -13,6 +13,7 @@ const PAGE: &str = include_str!("admin.html");
 
 pub async fn serve_admin(
     srv: Arc<ControlServer>,
+    port: u16,
     request_line: String,
     mut lines: Lines<BufReader<OwnedReadHalf>>,
     mut w: OwnedWriteHalf,
@@ -45,6 +46,13 @@ pub async fn serve_admin(
         origin_ok = o == format!("http://{host}");
     }
     let (status, ctype, body) = match (method.as_str(), path.as_str()) {
+        // DNS rebinding: a page on evil.example re-pointed at 127.0.0.1 is
+        // "same origin" to the browser, so only loopback host names count.
+        _ if !local_host(&host, port) => (
+            "421 Misdirected Request",
+            "text/plain",
+            "forbidden host".to_string(),
+        ),
         ("GET", "/") => ("200 OK", "text/html; charset=utf-8", PAGE.to_string()),
         ("POST", "/api") => {
             if !custom || !origin_ok || len > 1 << 20 {
@@ -72,4 +80,42 @@ pub async fn serve_admin(
     w.write_all(resp.as_bytes()).await?;
     w.shutdown().await?;
     Ok(())
+}
+
+/// Whether a Host header names this loopback listener (and not some other
+/// name that merely resolves to it).
+pub(crate) fn local_host(host: &str, port: u16) -> bool {
+    let host = host.to_ascii_lowercase();
+    let (name, p) = match host.rsplit_once(':') {
+        Some((n, p)) if !p.contains(']') && (!n.contains(':') || n.ends_with(']')) => (n, Some(p)),
+        _ => (host.as_str(), None),
+    };
+    if p.is_some_and(|p| p.parse() != Ok(port)) {
+        return false;
+    }
+    let ip = name.trim_start_matches('[').trim_end_matches(']');
+    name == "localhost"
+        || ip
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::local_host;
+
+    #[test]
+    fn only_loopback_host_names_are_accepted() {
+        assert!(local_host("127.0.0.1:7444", 7444));
+        assert!(local_host("localhost:7444", 7444));
+        assert!(local_host("LOCALHOST:7444", 7444));
+        assert!(local_host("[::1]:7444", 7444));
+        assert!(local_host("127.0.0.1", 7444));
+        assert!(!local_host("rebind.evil.example:7444", 7444));
+        assert!(!local_host("127.0.0.1:7445", 7444));
+        assert!(!local_host("127.0.0.1.evil.example:7444", 7444));
+        assert!(local_host("127.0.0.2:7444", 7444));
+        assert!(!local_host("", 7444));
+        assert!(!local_host("0x7f.1:7444", 7444));
+    }
 }

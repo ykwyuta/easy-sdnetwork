@@ -83,6 +83,21 @@ fn auth_key(srv: &ControlServer, tags: &[&str]) -> String {
             reusable: true,
             tags: tags.iter().map(|s| s.to_string()).collect(),
             expiry_hours: None,
+            name: None,
+        })
+        .unwrap();
+    v["auth_key"].as_str().unwrap().to_string()
+}
+
+/// A single-use key that gives the joining node a confirmed name, so the
+/// policy may refer to it by that name.
+fn named_key(srv: &ControlServer, name: &str) -> String {
+    let v = srv
+        .admin(AdminReq::CreateAuthKey {
+            reusable: false,
+            tags: vec![],
+            expiry_hours: None,
+            name: Some(name.into()),
         })
         .unwrap();
     v["auth_key"].as_str().unwrap().to_string()
@@ -97,6 +112,16 @@ fn agent_cfg(addr: SocketAddr, key: Key, name: &str, auth: &str) -> AgentConfig 
     c.dns = Some("127.0.0.1:0".parse().unwrap());
     c.local_api = None;
     c
+}
+
+/// This host's address on its default route (no packet is sent).
+async fn host_ip() -> Ipv4Addr {
+    let s = UdpSocket::bind("0.0.0.0:0").await.unwrap();
+    s.connect("192.0.2.1:9").await.unwrap();
+    match s.local_addr().unwrap().ip() {
+        IpAddr::V4(ip) if !ip.is_loopback() && !ip.is_unspecified() => ip,
+        other => panic!("no non-loopback IPv4 address: {other}"),
+    }
 }
 
 async fn echo_server() -> SocketAddr {
@@ -210,16 +235,15 @@ async fn ipv6_overlay_and_udp_over_an_ipv6_underlay() {
         ),
     )
     .await;
-    let ak = auth_key(&srv, &[]);
     let (tcp, udp) = tokio::join!(echo_server(), udp_echo());
-    let mut server_cfg = agent_cfg(addr, key, "server", &ak);
+    let mut server_cfg = agent_cfg(addr, key, "server", &named_key(&srv, "server"));
     server_cfg.bind_ip = Some(Ipv6Addr::LOCALHOST.into());
     server_cfg.serve = vec![(18080, tcp.to_string())];
     server_cfg.serve_udp = vec![(18053, udp.to_string())];
     let server = agent::start(server_cfg).await.unwrap();
     let v6 = server.status().await.unwrap().ip6.unwrap();
 
-    let mut client_cfg = agent_cfg(addr, key, "client", &ak);
+    let mut client_cfg = agent_cfg(addr, key, "client", &named_key(&srv, "client"));
     client_cfg.bind_ip = Some(Ipv6Addr::LOCALHOST.into());
     client_cfg.forwards_udp = vec![("127.0.0.1:0".parse().unwrap(), v6.to_string(), 18053)];
     let client = agent::start(client_cfg).await.unwrap();
@@ -384,7 +408,7 @@ async fn private_endpoint_requires_approval_and_relays_only_the_configured_port(
     provider_cfg.advertise_routes = vec![covering_route];
     provider_cfg.private_endpoints = vec![format!("{ip}:18080={backend}").parse().unwrap()];
     let provider = agent::start(provider_cfg).await.unwrap();
-    let client = agent::start(agent_cfg(addr, key, "client", &ak))
+    let client = agent::start(agent_cfg(addr, key, "client", &named_key(&srv, "client")))
         .await
         .unwrap();
     wait_peers(&provider, 1).await;
@@ -501,13 +525,18 @@ async fn mesh_direct_relay_dns_and_subnet() {
     let (srv, addr, key) = start_control(None).await;
     let ak = auth_key(&srv, &[]);
     let echo = echo_server().await;
+    // a "LAN" service behind bravo: this host's own non-loopback address
+    // (loopback is never dialed for peers, even inside an approved route)
+    let lan_ip = host_ip().await;
+    let lan_echo = echo_server_on(SocketAddr::new(lan_ip.into(), 0)).await;
+    let lan_route: netsim_core::Ipv4Cidr = format!("{lan_ip}/32").parse().unwrap();
 
     let a = agent::start(agent_cfg(addr, key, "alpha", &ak))
         .await
         .unwrap();
     let mut cb = agent_cfg(addr, key, "bravo", &ak);
     cb.serve = vec![(7, echo.to_string())];
-    cb.advertise_routes = vec!["127.0.0.0/8".parse().unwrap()];
+    cb.advertise_routes = vec![lan_route, "127.0.0.0/8".parse().unwrap()];
     let b = agent::start(cb).await.unwrap();
     let mut cc = agent_cfg(addr, key, "charlie", &ak);
     cc.serve = vec![(7, echo.to_string())];
@@ -560,10 +589,10 @@ async fn mesh_direct_relay_dns_and_subnet() {
 
     // subnet route: not approved yet → not reachable through bravo
     let st = b.status().await.unwrap();
-    assert_eq!(st.pending_routes.len(), 1);
+    assert_eq!(st.pending_routes.len(), 2);
     srv.admin(AdminReq::ApproveRoutes {
         node: "bravo".into(),
-        routes: vec!["127.0.0.0/8".parse().unwrap()],
+        routes: vec![lan_route, "127.0.0.0/8".parse().unwrap()],
     })
     .unwrap();
     let t0 = Instant::now();
@@ -578,8 +607,24 @@ async fn mesh_direct_relay_dns_and_subnet() {
         assert!(t0.elapsed() < Duration::from_secs(5));
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    // alpha reaches 127.0.0.1:<echo> *via bravo* (bravo dials it)
-    echo_roundtrip(a.socks5.unwrap(), "127.0.0.1", echo.port(), 50_000).await;
+    // alpha reaches the LAN service *via bravo* (bravo dials it)
+    echo_roundtrip(
+        a.socks5.unwrap(),
+        &lan_ip.to_string(),
+        lan_echo.port(),
+        50_000,
+    )
+    .await;
+    // ...but not bravo's loopback, although 127.0.0.0/8 was approved too
+    assert!(
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            socks_connect(a.socks5.unwrap(), "127.0.0.1", echo.port()),
+        )
+        .await
+        .map_or(true, |r| r.is_err()),
+        "bravo dialed its own loopback for a peer"
+    );
 
     // traffic counters
     let sa = a.status().await.unwrap();
