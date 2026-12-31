@@ -22,6 +22,7 @@
 #![allow(clippy::large_enum_variant)]
 
 pub mod agent;
+pub mod apiauth;
 pub mod control;
 pub mod ipv6;
 pub mod keys;

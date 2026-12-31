@@ -87,6 +87,10 @@ pub struct Acl6Rule {
 }
 
 impl Acl6Rule {
+    pub(crate) fn src(&self) -> Cidr6 {
+        self.src
+    }
+
     pub(crate) fn matches(&self, packet: &crate::wire::IpPacket) -> bool {
         let (IpAddr::V6(src), IpAddr::V6(dst)) = (packet.src, packet.dst) else {
             return false;

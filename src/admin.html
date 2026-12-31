@@ -50,8 +50,13 @@
   <div id="msg" class="err"></div>
 </main>
 <script>
+// the API token comes in the URL fragment (`esdn admin web`), which is
+// never sent to the server or written to logs
+const token = new URLSearchParams(location.hash.slice(1)).get('token') || '';
 async function api(req) {
-  const r = await fetch('/api', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Esdn': '1' }, body: JSON.stringify(req) });
+  if (!token) throw new Error('URL に API トークンがありません。esdn admin web で表示される URL を開いてください');
+  const r = await fetch('/api', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Esdn': token }, body: JSON.stringify(req) });
+  if (r.status === 403) throw new Error('API トークンが違います。esdn admin web で表示される URL を開き直してください');
   const j = await r.json();
   if (!j.ok) throw new Error(j.error);
   return j.result;

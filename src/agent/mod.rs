@@ -105,10 +105,14 @@ pub struct AgentConfig {
     pub forwards_udp: Vec<(SocketAddr, String, u16)>,
     pub advertise_routes: Vec<Ipv4Cidr>,
     pub advertise_exit: bool,
+    /// As an exit node, also relay to this host's private networks.
+    pub exit_allow_lan: bool,
     pub exit_node: Option<String>,
     pub upnp: bool,
     pub nat_pmp: Option<Ipv4Addr>,
     pub local_api: Option<SocketAddr>,
+    /// Token local API clients must present (see `apiauth`).
+    pub local_api_token: String,
     /// Never use direct paths (always relay). For testing / strict networks.
     pub no_direct: bool,
     pub extra_endpoints: Vec<SocketAddr>,
@@ -139,10 +143,12 @@ impl AgentConfig {
             forwards_udp: vec![],
             advertise_routes: vec![],
             advertise_exit: false,
+            exit_allow_lan: false,
             exit_node: None,
             upnp: false,
             nat_pmp: None,
             local_api: Some(SocketAddr::from(([127, 0, 0, 1], 41112))),
+            local_api_token: crate::apiauth::new_token(),
             no_direct: false,
             extra_endpoints: vec![],
             os_dns: true,
@@ -361,6 +367,7 @@ pub async fn start(cfg: AgentConfig) -> Result<Agent> {
                     serve_udp: cfg.serve_udp.iter().cloned().collect(),
                     private_endpoints,
                     exit_node: cfg.exit_node.clone(),
+                    exit_allow_lan: cfg.exit_allow_lan,
                 },
                 nm_rx.clone(),
                 dev_in_rx,
@@ -480,6 +487,7 @@ pub async fn start(cfg: AgentConfig) -> Result<Agent> {
                 api_addr = Some(l.local_addr()?);
                 tasks.push(tokio::spawn(local_api(
                     l,
+                    cfg.local_api_token.clone(),
                     cmd_tx.clone(),
                     ctl_out_tx.clone(),
                 )));
@@ -539,7 +547,12 @@ pub async fn start(cfg: AgentConfig) -> Result<Agent> {
     Ok(agent)
 }
 
-async fn local_api(l: TcpListener, cmd: mpsc::Sender<Cmd>, ctl: mpsc::Sender<CtlOut>) {
+async fn local_api(
+    l: TcpListener,
+    token: String,
+    cmd: mpsc::Sender<Cmd>,
+    ctl: mpsc::Sender<CtlOut>,
+) {
     loop {
         let Ok((s, peer)) = l.accept().await else {
             continue;
@@ -547,17 +560,28 @@ async fn local_api(l: TcpListener, cmd: mpsc::Sender<Cmd>, ctl: mpsc::Sender<Ctl
         if !peer.ip().is_loopback() {
             continue;
         }
-        let (cmd, ctl) = (cmd.clone(), ctl.clone());
+        let (cmd, ctl, token) = (cmd.clone(), ctl.clone(), token.clone());
         tokio::spawn(async move {
-            let _ = local_conn(s, cmd, ctl).await;
+            let _ = local_conn(s, &token, cmd, ctl).await;
         });
     }
 }
 
-async fn local_conn(s: TcpStream, cmd: mpsc::Sender<Cmd>, ctl: mpsc::Sender<CtlOut>) -> Result<()> {
+async fn local_conn(
+    s: TcpStream,
+    token: &str,
+    cmd: mpsc::Sender<Cmd>,
+    ctl: mpsc::Sender<CtlOut>,
+) -> Result<()> {
     let (r, mut w) = s.into_split();
-    let mut lines = BufReader::new(r).lines();
-    while let Some(line) = lines.next_line().await? {
+    let mut r = BufReader::new(r);
+    // any local process can connect: only the token holder may go on
+    if let Err(e) = crate::apiauth::check_hello(&mut r, token).await {
+        w.write_all(format!("{}\n", json!({"error": format!("{e:#}")})).as_bytes())
+            .await?;
+        return Ok(());
+    }
+    while let Some(line) = crate::apiauth::read_line(&mut r).await? {
         let req: LocalReq = match serde_json::from_str(&line) {
             Ok(r) => r,
             Err(e) => {
@@ -602,6 +626,7 @@ async fn local_conn(s: TcpStream, cmd: mpsc::Sender<Cmd>, ctl: mpsc::Sender<CtlO
 /// Send a request to a running agent's local API and return the lines.
 pub async fn local_request(
     addr: SocketAddr,
+    token: &str,
     req: &LocalReq,
     mut on_line: impl FnMut(serde_json::Value) -> bool,
 ) -> Result<()> {
@@ -609,11 +634,20 @@ pub async fn local_request(
         format!("ローカル API {addr} に接続できません (esdn up は起動していますか?)")
     })?;
     let (r, mut w) = s.into_split();
-    w.write_all(format!("{}\n", serde_json::to_string(req)?).as_bytes())
-        .await?;
+    let msg = format!(
+        "{}{}\n",
+        crate::apiauth::hello(token),
+        serde_json::to_string(req)?
+    );
+    w.write_all(msg.as_bytes()).await?;
     let mut lines = BufReader::new(r).lines();
     while let Some(l) = lines.next_line().await? {
         let v: serde_json::Value = serde_json::from_str(&l)?;
+        if let Some(e) = v.get("error").and_then(|e| e.as_str())
+            && e.contains("トークン")
+        {
+            bail!("{e}");
+        }
         if !on_line(v) {
             break;
         }

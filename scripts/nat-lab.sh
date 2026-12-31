@@ -64,7 +64,7 @@ done
 cd "$WORK"
 x inet "$ESDN" control --listen 198.51.100.1:7443 --state ctl.json >ctl.log 2>&1 &
 sleep 0.5
-x inet "$ESDN" admin authkey --reusable --control 198.51.100.1:7443 >ak.txt
+x inet "$ESDN" admin --state ctl.json authkey --reusable --control 198.51.100.1:7443 >ak.txt
 JOIN=$(grep "esdn up" ak.txt | sed 's/^ *esdn up//')
 
 x h2 python3 -m http.server 8000 --bind 127.0.0.1 >/dev/null 2>&1 &
@@ -72,14 +72,14 @@ x h1 "$ESDN" up $JOIN ${VERBOSE:+-v} --hostname h1 --state h1.json --tun esdn0 >
 x h2 "$ESDN" up $JOIN ${VERBOSE:+-v} --hostname h2 --state h2.json --serve 80=8000 >h2.log 2>&1 &
 sleep 2
 
-H2IP=$(x h1 "$ESDN" status --json | python3 -c 'import json,sys; print([p["ip"] for p in json.load(sys.stdin)["peers"] if p["name"]=="h2"][0])')
-H2IP6=$(x h1 "$ESDN" status --json | python3 -c 'import json,sys; print([p["ip6"] for p in json.load(sys.stdin)["peers"] if p["name"]=="h2"][0])')
-echo "== h1 status"; x h1 "$ESDN" status
+H2IP=$(x h1 "$ESDN" status --state h1.json --json | python3 -c 'import json,sys; print([p["ip"] for p in json.load(sys.stdin)["peers"] if p["name"]=="h2"][0])')
+H2IP6=$(x h1 "$ESDN" status --state h1.json --json | python3 -c 'import json,sys; print([p["ip6"] for p in json.load(sys.stdin)["peers"] if p["name"]=="h2"][0])')
+echo "== h1 status"; x h1 "$ESDN" status --state h1.json
 echo "== kernel ping h1 → h2 ($H2IP) over the overlay"
 x h1 ping -c 3 -i 0.3 "$H2IP"
 x h1 ping -6 -c 3 -i 0.3 "$H2IP6"
 echo "== esdn ping (path discovery)"
-x h1 "$ESDN" ping h2 -c 6
+x h1 "$ESDN" ping --state h1.json h2 -c 6
 echo "== HTTP from h1 (kernel TCP) to h2 (netsim-core TCP) by MagicDNS-equivalent address"
 x h1 curl -s -o /dev/null -w "HTTP %{http_code}, %{size_download} bytes\n" "http://$H2IP/"
 x h1 curl -fgs --max-time 10 -o /dev/null -w "IPv6 HTTP %{http_code}, %{size_download} bytes\n" "http://[$H2IP6]/"
@@ -87,11 +87,11 @@ echo "== h2 → h1 via SOCKS5 (h1 is a TUN node: its kernel answers)"
 x h1 python3 -m http.server 8080 --bind 0.0.0.0 >/dev/null 2>&1 &
 sleep 0.5
 x h2 curl -s -o /dev/null -w "HTTP %{http_code}\n" --socks5-hostname 127.0.0.1:1055 http://h1.esdn:8080/
-echo "== h1 status"; x h1 "$ESDN" status
+echo "== h1 status"; x h1 "$ESDN" status --state h1.json
 echo "== NAT mappings seen by the server"
-x inet "$ESDN" admin nodes --json | python3 -c 'import json,sys; [print(n["name"], n["endpoints"]) for n in json.load(sys.stdin)]'
+x inet "$ESDN" admin --state ctl.json nodes --json | python3 -c 'import json,sys; [print(n["name"], n["endpoints"]) for n in json.load(sys.stdin)]'
 
-PATH_NOW=$(x h1 "$ESDN" ping h2 -c 1 | head -1)
+PATH_NOW=$(x h1 "$ESDN" ping --state h1.json h2 -c 1 | head -1)
 echo "$PATH_NOW"
 if [ "$SYMMETRIC" = 1 ]; then
   case "$PATH_NOW" in *relay*) echo "OK: symmetric NAT → relay";; *) echo "unexpected path"; exit 1;; esac

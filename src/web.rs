@@ -6,7 +6,7 @@ use crate::proto::AdminReq;
 use anyhow::Result;
 use serde_json::json;
 use std::sync::Arc;
-use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader, Lines};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 
 const PAGE: &str = include_str!("admin.html");
@@ -15,27 +15,32 @@ pub async fn serve_admin(
     srv: Arc<ControlServer>,
     port: u16,
     request_line: String,
-    mut lines: Lines<BufReader<OwnedReadHalf>>,
+    mut r: BufReader<OwnedReadHalf>,
     mut w: OwnedWriteHalf,
 ) -> Result<()> {
     let mut parts = request_line.split_whitespace();
     let method = parts.next().unwrap_or("").to_string();
     let path = parts.next().unwrap_or("/").to_string();
     let mut len = 0usize;
-    let mut custom = false;
+    let mut token = None;
     let mut origin_ok = true;
     let mut host = String::new();
     let mut origin = None;
-    while let Some(h) = lines.next_line().await? {
+    let mut headers = 0;
+    while let Some(h) = crate::apiauth::read_line(&mut r).await? {
         if h.is_empty() {
             break;
+        }
+        headers += 1;
+        if headers > 100 {
+            anyhow::bail!("ヘッダが多すぎます");
         }
         if let Some((k, v)) = h.split_once(':') {
             let k = k.trim().to_ascii_lowercase();
             let v = v.trim().to_string();
             match k.as_str() {
                 "content-length" => len = v.parse().unwrap_or(0),
-                "x-esdn" => custom = true,
+                "x-esdn" => token = Some(v),
                 "host" => host = v,
                 "origin" => origin = Some(v),
                 _ => {}
@@ -55,10 +60,12 @@ pub async fn serve_admin(
         ),
         ("GET", "/") => ("200 OK", "text/html; charset=utf-8", PAGE.to_string()),
         ("POST", "/api") => {
-            if !custom || !origin_ok || len > 1 << 20 {
+            // the page gets the token from its URL (`esdn admin web`) and
+            // sends it in X-Esdn, which also rules out plain form posts
+            let token_ok = token.is_some_and(|t| crate::apiauth::secret_eq(&t, &srv.admin_token()));
+            if !token_ok || !origin_ok || len > 1 << 20 {
                 ("403 Forbidden", "text/plain", "forbidden".to_string())
             } else {
-                let mut r = lines.into_inner();
                 let mut b = vec![0u8; len];
                 r.read_exact(&mut b).await?;
                 let v = match serde_json::from_slice::<AdminReq>(&b) {

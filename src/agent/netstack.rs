@@ -20,6 +20,7 @@ use netsim_core::tcp::{ConnKey, TcpConn, TcpEvent, reset_for};
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -29,6 +30,14 @@ use tracing::{debug, trace};
 /// Unacknowledged bytes a connection may hold before reading from the local
 /// socket pauses (send-side back-pressure).
 const SEND_BUDGET: usize = 512 * 1024;
+/// Received bytes not yet written to the local socket. The advertised TCP
+/// window shrinks as this fills, so a well-behaved sender pauses; a sender
+/// that ignores the window and overruns MAX_UNREAD is reset.
+const RCV_BUF: usize = netsim_core::tcp::RCV_BUF;
+const MAX_UNREAD: usize = 4 * RCV_BUF;
+/// Open overlay TCP connections, and connections being dialed for peers.
+const MAX_CONNS: usize = 4096;
+const MAX_DIALING: usize = 256;
 
 #[derive(Clone, Debug, Default)]
 pub struct StackConfig {
@@ -37,6 +46,9 @@ pub struct StackConfig {
     pub serve_udp: HashMap<u16, String>,
     pub private_endpoints: HashMap<SocketAddrV4, SocketAddr>,
     pub exit_node: Option<String>,
+    /// As an exit node, also relay to private / LAN addresses of this
+    /// host's networks (off by default: an exit node is for the internet).
+    pub exit_allow_lan: bool,
 }
 
 /// Data from the stack to the application side of a connection.
@@ -54,6 +66,8 @@ enum Ev {
         reply: oneshot::Sender<Result<AppConn, String>>,
     },
     Data(ConnKey, Vec<u8>),
+    /// The application drained received data: the window may reopen.
+    Drained(ConnKey),
     Eof(ConnKey),
     Abort(ConnKey),
     Dialed {
@@ -120,6 +134,7 @@ pub struct AppConn {
     key: ConnKey,
     rx: mpsc::UnboundedReceiver<ToApp>,
     budget: Arc<Semaphore>,
+    unread: Arc<AtomicUsize>,
     ev: mpsc::Sender<Ev>,
 }
 
@@ -127,6 +142,9 @@ struct Conn {
     tcp: TcpConn,
     app: mpsc::UnboundedSender<ToApp>,
     budget: Arc<Semaphore>,
+    /// Bytes handed to the application and not yet written out; this bounds
+    /// what `app` (unbounded) can hold.
+    unread: Arc<AtomicUsize>,
     connect_reply: Option<oneshot::Sender<Result<AppConn, String>>>,
     /// Pending AppConn handed out once the handshake completes.
     app_side: Option<AppConn>,
@@ -226,7 +244,7 @@ fn dialable(ip: Ipv4Addr) -> bool {
         || ip.octets()[0] == 0)
 }
 
-fn routed_address(map: Option<&crate::proto::NetMap>, addr: IpAddr) -> bool {
+fn routed_address(map: Option<&crate::proto::NetMap>, addr: IpAddr, exit_lan: bool) -> bool {
     map.is_some_and(|m| {
         let subnet = if let IpAddr::V4(v4) = addr {
             dialable(v4)
@@ -237,7 +255,10 @@ fn routed_address(map: Option<&crate::proto::NetMap>, addr: IpAddr) -> bool {
         } else {
             false
         };
-        subnet || (m.me.exit && crate::ipv6::exit_destination(addr, m.prefix))
+        subnet
+            || (m.me.exit
+                && crate::ipv6::exit_destination(addr, m.prefix)
+                && (exit_lan || !crate::ipv6::lan_address(addr)))
     })
 }
 
@@ -265,9 +286,10 @@ impl Stack {
 
     fn close_revoked_endpoints(&mut self) {
         let approved = self.netmap.borrow().clone();
+        let exit_lan = self.cfg.exit_allow_lan;
         self.conns.retain(|key, conn| {
             let revoked = !local_address(approved.as_deref(), key.0)
-                && !routed_address(approved.as_deref(), key.0);
+                && !routed_address(approved.as_deref(), key.0, exit_lan);
             if revoked {
                 let _ = conn.app.send(ToApp::Reset);
             }
@@ -286,8 +308,10 @@ impl Stack {
                     if changed.is_err() { return; }
                     self.close_revoked_endpoints();
                     let map = self.netmap.borrow();
+                    let exit_lan = self.cfg.exit_allow_lan;
                     self.udp_relays.retain(|(local, _), _| {
-                        local_address(map.as_deref(), local.ip()) || routed_address(map.as_deref(), local.ip())
+                        local_address(map.as_deref(), local.ip())
+                            || routed_address(map.as_deref(), local.ip(), exit_lan)
                     });
                 },
                 _ = tick.tick() => self.poll_all(),
@@ -312,7 +336,13 @@ impl Stack {
         };
         let Some(me) = self.my_ip(p.dst) else { return };
         let local = p.dst == me;
-        if !local && !routed_address(self.netmap.borrow().as_deref(), p.dst) {
+        if !local
+            && !routed_address(
+                self.netmap.borrow().as_deref(),
+                p.dst,
+                self.cfg.exit_allow_lan,
+            )
+        {
             return;
         }
         match p.payload {
@@ -381,6 +411,7 @@ impl Stack {
         let key: ConnKey = (dst, seg.dst_port, src, seg.src_port);
         let now = self.now();
         if let Some(c) = self.conns.get_mut(&key) {
+            sync_window(c);
             let before = c.tcp.buf.len();
             let (segs, evs) = c.tcp.on_segment(&seg, now);
             let after = c.tcp.buf.len();
@@ -402,6 +433,16 @@ impl Stack {
         }
         if self.dialing.contains(&key) {
             return; // retransmitted SYN while we are still connecting
+        }
+        if self.conns.len() >= MAX_CONNS || self.dialing.len() >= MAX_DIALING {
+            debug!(
+                "接続数の上限: {src}:{} → {dst}:{} を拒否",
+                seg.src_port, seg.dst_port
+            );
+            if let Some(r) = reset_for(&seg) {
+                self.emit_seg(&key, r);
+            }
+            return;
         }
         let me = self.my_ip(dst);
         let target = if Some(dst) == me {
@@ -444,12 +485,14 @@ impl Stack {
     fn new_conn(&mut self, key: ConnKey, tcp: TcpConn) -> AppConn {
         let (app_tx, app_rx) = mpsc::unbounded_channel();
         let budget = Arc::new(Semaphore::new(SEND_BUDGET));
+        let unread = Arc::new(AtomicUsize::new(0));
         self.conns.insert(
             key,
             Conn {
                 tcp,
                 app: app_tx,
                 budget: budget.clone(),
+                unread: unread.clone(),
                 connect_reply: None,
                 app_side: None,
             },
@@ -458,6 +501,7 @@ impl Stack {
             key,
             rx: app_rx,
             budget,
+            unread,
             ev: self.ev_tx.clone(),
         }
     }
@@ -566,7 +610,11 @@ impl Stack {
                 self.dialing.remove(&key);
                 let dst = key.0;
                 if Some(dst) != self.my_ip(dst)
-                    && !routed_address(self.netmap.borrow().as_deref(), dst)
+                    && !routed_address(
+                        self.netmap.borrow().as_deref(),
+                        dst,
+                        self.cfg.exit_allow_lan,
+                    )
                 {
                     return;
                 }
@@ -601,6 +649,15 @@ impl Stack {
                     c.tcp.close();
                 }
             }
+            Ev::Drained(key) => {
+                if let Some(c) = self.conns.get_mut(&key)
+                    && c.tcp.state == netsim_core::tcp::TcpState::Established
+                {
+                    sync_window(c);
+                    let update = window_update(&c.tcp);
+                    self.emit_seg(&key, update);
+                }
+            }
             Ev::Abort(key) => {
                 if let Some(c) = self.conns.remove(&key)
                     && !c.tcp.is_closed()
@@ -628,6 +685,17 @@ impl Stack {
                     }
                 }
                 TcpEvent::Data(d) => {
+                    let unread = c.unread.fetch_add(d.len(), Ordering::AcqRel) + d.len();
+                    if unread > MAX_UNREAD {
+                        // the sender ignores our window: drop the connection
+                        // rather than buffer without bound
+                        debug!("受信ウィンドウを超えて送られたため切断: {key:?}");
+                        let _ = c.app.send(ToApp::Reset);
+                        let r = c.tcp.rst();
+                        self.conns.remove(key);
+                        self.emit_seg(key, r);
+                        return;
+                    }
                     let _ = c.app.send(ToApp::Data(d));
                 }
                 TcpEvent::PeerClosed => {
@@ -658,6 +726,7 @@ impl Stack {
             let Some(c) = self.conns.get_mut(&key) else {
                 continue;
             };
+            sync_window(c);
             let (segs, evs) = c.tcp.poll(now);
             for s in segs {
                 self.emit_seg(&key, s);
@@ -667,12 +736,35 @@ impl Stack {
     }
 }
 
+/// Advertise only the receive space the application has not yet used.
+fn sync_window(c: &mut Conn) {
+    c.tcp.rcv_buf = RCV_BUF.saturating_sub(c.unread.load(Ordering::Acquire));
+}
+
+/// A bare ACK that carries the current window.
+fn window_update(tcp: &TcpConn) -> TcpSegment {
+    TcpSegment {
+        src_port: tcp.key.1,
+        dst_port: tcp.key.3,
+        seq: tcp
+            .snd_una
+            .wrapping_add(tcp.sent as u32)
+            .wrapping_add(tcp.fin_sent as u32),
+        ack: tcp.rcv_nxt,
+        flags: TcpFlags(TcpFlags::ACK),
+        window: tcp.rcv_buf.min(65535) as u16,
+        mss: None,
+        payload: vec![],
+    }
+}
+
 /// Shovel bytes between a local socket and an overlay connection.
 pub async fn pipe(stream: TcpStream, conn: AppConn) {
     let AppConn {
         key,
         mut rx,
         budget,
+        unread,
         ev,
     } = conn;
     stream.set_nodelay(true).ok();
@@ -707,6 +799,12 @@ pub async fn pipe(stream: TcpStream, conn: AppConn) {
                 if w.write_all(&d).await.is_err() {
                     let _ = ev.send(Ev::Abort(key)).await;
                     break;
+                }
+                let before = unread.fetch_sub(d.len(), Ordering::AcqRel);
+                // the window had (nearly) closed and now has room again:
+                // tell the sender instead of waiting for its persist probe
+                if before > RCV_BUF / 2 && before - d.len() <= RCV_BUF / 2 {
+                    let _ = ev.send(Ev::Drained(key)).await;
                 }
             }
             ToApp::Eof => {
@@ -753,7 +851,7 @@ mod tests {
             packet_filter6: vec![],
             pending_routes: vec![],
         };
-        let routed = |ip: &str| routed_address(Some(&map), ip.parse().unwrap());
+        let routed = |ip: &str| routed_address(Some(&map), ip.parse().unwrap(), false);
         assert!(routed("192.168.1.10"));
         assert!(routed("10.0.0.1"));
         for ip in [
@@ -765,5 +863,25 @@ mod tests {
         ] {
             assert!(!routed(ip), "{ip} must not be dialed");
         }
+
+        // an exit node relays to the internet, not to its own LAN
+        let mut exit = map.clone();
+        exit.me.routes.clear();
+        exit.me.exit = true;
+        let via_exit = |ip: &str, lan| routed_address(Some(&exit), ip.parse().unwrap(), lan);
+        assert!(via_exit("93.184.216.34", false));
+        assert!(via_exit("2001:db8::1", false));
+        for ip in [
+            "192.168.1.1",
+            "10.0.0.1",
+            "172.16.5.5",
+            "100.100.1.1",
+            "fd00::1",
+            "127.0.0.1",
+        ] {
+            assert!(!via_exit(ip, false), "{ip} reached through the exit node");
+        }
+        assert!(via_exit("192.168.1.1", true), "--exit-node-allow-lan");
+        assert!(!via_exit("127.0.0.1", true));
     }
 }

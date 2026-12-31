@@ -56,6 +56,9 @@ enum Cmd {
         /// 管理 API のアドレス
         #[arg(long, default_value = "127.0.0.1:7444")]
         admin: SocketAddr,
+        /// esdn control の状態ファイル (横の .api-token を認証に使う)
+        #[arg(long, default_value = "esdn-control.json")]
+        state: PathBuf,
         #[command(subcommand)]
         cmd: AdminCmd,
     },
@@ -67,6 +70,9 @@ enum Cmd {
         json: bool,
         #[arg(long, default_value = "127.0.0.1:41112")]
         local_api: SocketAddr,
+        /// esdn up の状態ファイル (横の .api-token を認証に使う)
+        #[arg(long)]
+        state: Option<PathBuf>,
     },
     /// ピアへの到達性と経路 (direct / relay) を確認する
     Ping {
@@ -76,11 +82,17 @@ enum Cmd {
         c: u32,
         #[arg(long, default_value = "127.0.0.1:41112")]
         local_api: SocketAddr,
+        /// esdn up の状態ファイル (横の .api-token を認証に使う)
+        #[arg(long)]
+        state: Option<PathBuf>,
     },
     /// ネットワークから抜ける (ノードを削除し、エージェントを停止)
     Logout {
         #[arg(long, default_value = "127.0.0.1:41112")]
         local_api: SocketAddr,
+        /// esdn up の状態ファイル (横の .api-token を認証に使う)
+        #[arg(long)]
+        state: Option<PathBuf>,
     },
 }
 
@@ -88,6 +100,8 @@ enum Cmd {
 enum AdminCmd {
     /// サーバ情報
     Info,
+    /// 管理画面の URL (API トークン付き) を表示する
+    Web,
     /// ノード一覧
     Nodes {
         #[arg(long)]
@@ -185,6 +199,9 @@ struct UpArgs {
     /// SOCKS5 / ポート転送向けの出口ノードを提供する
     #[arg(long, conflicts_with_all = ["exit_node", "tun"])]
     advertise_exit_node: bool,
+    /// 出口ノードとして、このホストの LAN (プライベートアドレス) への中継も許可する
+    #[arg(long, requires = "advertise_exit_node")]
+    exit_node_allow_lan: bool,
     /// オーバーレイ外の通信に使う承認済みの出口ノードを選択する
     #[arg(long, conflicts_with = "tun")]
     exit_node: Option<String>,
@@ -295,18 +312,30 @@ async fn run(cmd: Cmd) -> Result<()> {
             cfg.domain = domain;
             cfg.prefix = prefix.net();
             cfg.node_key_hours = node_key_hours;
+            cfg.admin_token = esdn::apiauth::new_token();
             let admin = cfg.admin;
+            let token_path = esdn::apiauth::token_path(&cfg.state_path);
+            esdn::apiauth::write_token(&token_path, &cfg.admin_token)?;
             let srv = ControlServer::open(cfg)?;
             println!("サーバ鍵: {}", srv.public_key());
-            println!("管理画面: http://{admin}/");
+            println!("管理 API トークン: {}", token_path.display());
+            println!("管理画面: esdn admin web で URL を表示します");
             println!("ノードを追加するには: esdn admin --admin {admin} authkey");
             srv.run().await
         }
-        Cmd::Admin { admin, cmd } => admin_cmd(admin, cmd).await,
+        Cmd::Admin { admin, state, cmd } => {
+            let token = esdn::apiauth::read_token(&esdn::apiauth::token_path(&state))?;
+            admin_cmd(admin, &token, cmd).await
+        }
         Cmd::Up(a) => up(a).await,
-        Cmd::Status { json, local_api } => {
+        Cmd::Status {
+            json,
+            local_api,
+            state,
+        } => {
+            let token = local_token(state)?;
             let mut st: Option<Status> = None;
-            agent::local_request(local_api, &LocalReq::Status, |v| {
+            agent::local_request(local_api, &token, &LocalReq::Status, |v| {
                 st = serde_json::from_value(v).ok();
                 false
             })
@@ -323,10 +352,13 @@ async fn run(cmd: Cmd) -> Result<()> {
             target,
             c,
             local_api,
+            state,
         } => {
+            let token = local_token(state)?;
             let mut ok = 0;
             agent::local_request(
                 local_api,
+                &token,
                 &LocalReq::Ping {
                     target: target.clone(),
                     count: c,
@@ -356,17 +388,29 @@ async fn run(cmd: Cmd) -> Result<()> {
             }
             Ok(())
         }
-        Cmd::Logout { local_api } => {
-            agent::local_request(local_api, &LocalReq::Logout, |_| false).await?;
+        Cmd::Logout { local_api, state } => {
+            let token = local_token(state)?;
+            agent::local_request(local_api, &token, &LocalReq::Logout, |_| false).await?;
             println!("ログアウトしました");
             Ok(())
         }
     }
 }
 
-async fn admin_cmd(admin: SocketAddr, cmd: AdminCmd) -> Result<()> {
+/// The local API token of the `esdn up` that uses this state file.
+fn local_token(state: Option<PathBuf>) -> Result<String> {
+    let state = state.unwrap_or_else(default_state_path);
+    esdn::apiauth::read_token(&esdn::apiauth::token_path(&state))
+}
+
+async fn admin_cmd(admin: SocketAddr, token: &str, cmd: AdminCmd) -> Result<()> {
+    if let AdminCmd::Web = cmd {
+        // the token goes in the fragment: browsers never send it anywhere
+        println!("http://{admin}/#token={token}");
+        return Ok(());
+    }
     let req = match &cmd {
-        AdminCmd::Info => AdminReq::Info,
+        AdminCmd::Info | AdminCmd::Web => AdminReq::Info,
         AdminCmd::Nodes { .. } => AdminReq::Nodes,
         AdminCmd::Authkey {
             reusable,
@@ -399,7 +443,7 @@ async fn admin_cmd(admin: SocketAddr, cmd: AdminCmd) -> Result<()> {
             name: name.clone(),
         },
     };
-    let v = control::admin_request(admin, &req).await?;
+    let v = control::admin_request(admin, token, &req).await?;
     match cmd {
         AdminCmd::Nodes { json: false } => {
             let nodes = v.as_array().cloned().unwrap_or_default();
@@ -461,7 +505,7 @@ async fn admin_cmd(admin: SocketAddr, cmd: AdminCmd) -> Result<()> {
             let ctl = match control {
                 Some(c) => c,
                 None => {
-                    let info = control::admin_request(admin, &AdminReq::Info).await?;
+                    let info = control::admin_request(admin, token, &AdminReq::Info).await?;
                     let l = info["listen"].as_str().unwrap_or("").to_string();
                     if l.starts_with("0.0.0.0:") || l.starts_with("[::]:") {
                         format!(
@@ -489,6 +533,7 @@ async fn admin_cmd(admin: SocketAddr, cmd: AdminCmd) -> Result<()> {
 
 async fn up(a: UpArgs) -> Result<()> {
     let state_path = a.state.clone().unwrap_or_else(default_state_path);
+    let api_token = esdn::apiauth::new_token();
     let mut st: NodeState = match std::fs::read_to_string(&state_path) {
         Ok(t) => serde_json::from_str(&t)
             .with_context(|| format!("{} が壊れています", state_path.display()))?,
@@ -558,8 +603,10 @@ async fn up(a: UpArgs) -> Result<()> {
         .map(|s| esdn::agent::socks::parse_forward(s))
         .collect::<Result<_>>()?;
     cfg.advertise_exit = a.advertise_exit_node;
+    cfg.exit_allow_lan = a.exit_node_allow_lan;
     cfg.exit_node = a.exit_node.clone();
     cfg.local_api = Some(a.local_api);
+    cfg.local_api_token = api_token.clone();
     cfg.no_direct = a.relay_only;
     cfg.upnp = a.upnp;
     cfg.nat_pmp = a.nat_pmp;
@@ -572,6 +619,8 @@ async fn up(a: UpArgs) -> Result<()> {
         std::fs::create_dir_all(d).ok();
     }
     esdn::keys::write_private(&state_path, &serde_json::to_vec_pretty(&st)?)?;
+    // `esdn status` / `ping` / `logout` authenticate with this file
+    esdn::apiauth::write_token(&esdn::apiauth::token_path(&state_path), &api_token)?;
     let s = agent.status().await?;
     println!(
         "参加しました: {} ({})",

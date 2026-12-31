@@ -46,6 +46,19 @@ const MAX_CONNTRACK: usize = 65536;
 /// How long the rest of a fragmented datagram may trail its first fragment.
 const FRAGMENT_TTL: Duration = Duration::from_secs(30);
 const MAX_FRAGMENTED_DATAGRAMS: usize = 4096;
+const MAX_INIT_TS: usize = 65536;
+/// Fragments that overtook their first fragment wait this long at most,
+/// within these limits.
+const FRAGMENT_WAIT: Duration = Duration::from_secs(2);
+const MAX_WAITING_DATAGRAMS: usize = 256;
+const MAX_FRAGMENTS_PER_DATAGRAM: usize = 64;
+const MAX_WAITING_FRAGMENT_BYTES: usize = 1 << 20;
+
+struct WaitingFragments {
+    since: Instant,
+    bytes: usize,
+    frags: Vec<(u16, Vec<u8>)>,
+}
 /// A peer's CallMeMaybe starts at most one probe round per interval.
 const CALLME_MIN_INTERVAL: Duration = Duration::from_secs(1);
 
@@ -263,6 +276,12 @@ pub struct Engine {
     /// Fragmented IPv4 datagrams whose first fragment passed the filter:
     /// (peer, src, dst, proto, id) → (when, transport header length).
     frags: HashMap<FragKey, (Instant, u16)>,
+    /// Newest handshake timestamp seen from each key (replay protection
+    /// that outlives the peer's entry).
+    init_ts: HashMap<Key, u64>,
+    /// Fragments that arrived before their datagram's first fragment.
+    frag_wait: HashMap<FragKey, WaitingFragments>,
+    frag_wait_bytes: usize,
     pings: HashMap<u64, PendingPing>,
     // endpoint discovery
     probes: Vec<StunProbe>,
@@ -346,6 +365,9 @@ impl Engine {
             exit: None,
             conntrack: HashMap::new(),
             frags: HashMap::new(),
+            init_ts: HashMap::new(),
+            frag_wait: HashMap::new(),
+            frag_wait_bytes: 0,
             pings: HashMap::new(),
             probes,
             local_eps: Vec::new(),
@@ -686,7 +708,15 @@ impl Engine {
             debug!("未知のノード {} からのハンドシェイクを破棄", key.short());
             return;
         };
-        if ts <= peer.last_init_ts {
+        // the newest timestamp is kept per key, also while the peer is out
+        // of the map, so a captured Init cannot be replayed after it returns
+        let last = self
+            .init_ts
+            .get(&key)
+            .copied()
+            .unwrap_or(0)
+            .max(peer.last_init_ts);
+        if ts <= last {
             trace!(
                 "{} からの古いハンドシェイク (再送/リプレイ) を破棄",
                 peer.info.name
@@ -694,6 +724,9 @@ impl Engine {
             return;
         }
         peer.last_init_ts = ts;
+        if self.init_ts.len() < MAX_INIT_TS || self.init_ts.contains_key(&key) {
+            self.init_ts.insert(key, ts);
+        }
         let mut out = vec![0u8; 256];
         let Ok(m) = hs.write_message(&[], &mut out) else {
             return;
@@ -924,32 +957,70 @@ impl Engine {
     /// first fragment too short to hold the header is dropped.
     fn on_inbound_fragment(&mut self, from: Key, pkt: Vec<u8>, f: wire::Ipv4Fragment) {
         let key = (from, f.src, f.dst, f.proto, f.id);
-        let ok = if f.offset == 0 {
-            let Some((head, header_len)) = f.head else {
-                debug!("短すぎる先頭フラグメントを破棄: {} → {}", f.src, f.dst);
-                return;
-            };
-            let p = wire::IpPacket {
-                src: f.src.into(),
-                dst: f.dst.into(),
-                payload: head,
-            };
-            let ok = self.inbound_allowed(from, p);
-            if ok && (self.frags.len() < MAX_FRAGMENTED_DATAGRAMS || self.frags.contains_key(&key))
-            {
-                self.frags.insert(key, (Instant::now(), header_len));
+        if f.offset != 0 {
+            match self.frags.get(&key) {
+                Some(&(t, header_len)) if t.elapsed() < FRAGMENT_TTL => {
+                    if f.offset >= header_len {
+                        let _ = self.dev_tx.try_send(pkt);
+                    } else {
+                        debug!("ヘッダに重なるフラグメントを破棄: {} → {}", f.src, f.dst);
+                    }
+                }
+                Some(_) => {}
+                // the head has not arrived yet: hold the fragment briefly
+                None => self.hold_fragment(key, f.offset, pkt),
             }
-            ok
-        } else {
-            self.frags.get(&key).is_some_and(|&(t, header_len)| {
-                t.elapsed() < FRAGMENT_TTL && f.offset >= header_len
-            })
-        };
-        if ok {
-            let _ = self.dev_tx.try_send(pkt);
-        } else {
-            debug!("フラグメントを拒否: {} → {} id={}", f.src, f.dst, f.id);
+            return;
         }
+        let waiting = self.frag_wait.remove(&key);
+        if let Some(w) = &waiting {
+            self.frag_wait_bytes -= w.bytes;
+        }
+        let Some((head, header_len)) = f.head else {
+            debug!("短すぎる先頭フラグメントを破棄: {} → {}", f.src, f.dst);
+            return;
+        };
+        let p = wire::IpPacket {
+            src: f.src.into(),
+            dst: f.dst.into(),
+            payload: head,
+        };
+        if !self.inbound_allowed(from, p) {
+            debug!("フラグメントを拒否: {} → {} id={}", f.src, f.dst, f.id);
+            return;
+        }
+        if self.frags.len() < MAX_FRAGMENTED_DATAGRAMS || self.frags.contains_key(&key) {
+            self.frags.insert(key, (Instant::now(), header_len));
+        }
+        let _ = self.dev_tx.try_send(pkt);
+        // later fragments that overtook the head may follow now
+        for (offset, frag) in waiting.map(|w| w.frags).unwrap_or_default() {
+            if offset >= header_len {
+                let _ = self.dev_tx.try_send(frag);
+            }
+        }
+    }
+
+    fn hold_fragment(&mut self, key: FragKey, offset: u16, pkt: Vec<u8>) {
+        if self.frag_wait_bytes + pkt.len() > MAX_WAITING_FRAGMENT_BYTES
+            || (!self.frag_wait.contains_key(&key) && self.frag_wait.len() >= MAX_WAITING_DATAGRAMS)
+        {
+            return;
+        }
+        let w = self
+            .frag_wait
+            .entry(key)
+            .or_insert_with(|| WaitingFragments {
+                since: Instant::now(),
+                bytes: 0,
+                frags: Vec::new(),
+            });
+        if w.frags.len() >= MAX_FRAGMENTS_PER_DATAGRAM {
+            return;
+        }
+        w.bytes += pkt.len();
+        self.frag_wait_bytes += pkt.len();
+        w.frags.push((offset, pkt));
     }
 
     /// Cryptokey routing, connection tracking and the ACL for one inbound
@@ -1300,6 +1371,17 @@ impl Engine {
             self.frags
                 .retain(|_, (t, _)| now.duration_since(*t) < FRAGMENT_TTL);
         }
+        if !self.frag_wait.is_empty() {
+            let mut freed = 0;
+            self.frag_wait.retain(|_, w| {
+                let keep = now.duration_since(w.since) < FRAGMENT_WAIT;
+                if !keep {
+                    freed += w.bytes;
+                }
+                keep
+            });
+            self.frag_wait_bytes -= freed;
+        }
     }
 
     fn status(&self) -> Status {
@@ -1408,8 +1490,13 @@ mod tests {
     /// An engine whose filter lets PEER reach ME on TCP port 80 only, and
     /// the receiver of what it hands to the device.
     async fn engine() -> (Engine, Key, mpsc::Receiver<Vec<u8>>) {
+        let (e, peer, rx, _) = engine_with(&KeyPair::generate()).await;
+        (e, peer, rx)
+    }
+
+    async fn engine_with(peer_kp: &KeyPair) -> (Engine, Key, mpsc::Receiver<Vec<u8>>, NetMap) {
         let kp = KeyPair::generate();
-        let peer = KeyPair::generate().public;
+        let peer = peer_kp.public;
         let udp = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
         let (ctl_out, _ctl_out_rx) = mpsc::channel(16);
         let (_ctl_in_tx, ctl_in) = mpsc::channel(16);
@@ -1447,7 +1534,7 @@ mod tests {
             }),
         });
         let mut e = Engine::new(kp.clone(), &io, shared, true, vec![], vec![], None);
-        e.apply_netmap(NetMap {
+        let nm = NetMap {
             me: info(kp.public, "me", ME),
             peers: vec![info(peer, "peer", PEER)],
             domain: "esdn".into(),
@@ -1461,8 +1548,42 @@ mod tests {
             }],
             packet_filter6: vec![],
             pending_routes: vec![],
-        });
-        (e, peer, dev_out)
+        };
+        e.apply_netmap(nm.clone());
+        // keep the engine's channels open for the test's lifetime
+        std::mem::forget((_ctl_out_rx, _ctl_in_tx, _dev_in, _cmd));
+        (e, peer, dev_out, nm)
+    }
+
+    #[tokio::test]
+    async fn a_handshake_cannot_be_replayed_after_the_peer_returns() {
+        let peer_kp = KeyPair::generate();
+        let (mut e, peer, _rx, nm) = engine_with(&peer_kp).await;
+        let me = nm.me.key;
+        let init = |ts: u64| {
+            let mut hs = peer_kp.initiator(&me).unwrap();
+            let mut buf = vec![0u8; 256];
+            let n = hs.write_message(&ts.to_be_bytes(), &mut buf).unwrap();
+            buf.truncate(n);
+            buf
+        };
+        let sessions = |e: &Engine| e.peers.get(&peer).map_or(0, |p| p.sessions.len());
+        let first = init(1_000);
+        e.on_init(1, &first, Path::Relay);
+        assert_eq!(sessions(&e), 1);
+        e.on_init(2, &first, Path::Relay);
+        assert_eq!(sessions(&e), 1, "replay accepted");
+
+        // the peer leaves the map and comes back
+        let mut empty = nm.clone();
+        empty.peers.clear();
+        e.apply_netmap(empty);
+        e.apply_netmap(nm);
+        assert_eq!(sessions(&e), 0);
+        e.on_init(3, &first, Path::Relay);
+        assert_eq!(sessions(&e), 0, "replay accepted after the peer returned");
+        e.on_init(4, &init(2_000), Path::Relay);
+        assert_eq!(sessions(&e), 1, "a fresh handshake is accepted");
     }
 
     fn syn(port: u16) -> Ipv4Packet {
@@ -1533,6 +1654,27 @@ mod tests {
             e.on_inbound(peer, f.encode());
         }
         assert_eq!(delivered(&mut rx), frags.len());
+    }
+
+    #[tokio::test]
+    async fn fragments_that_overtake_their_head_wait_for_it() {
+        let (mut e, peer, mut rx) = engine().await;
+        let mut ok = syn(80);
+        ok.id = 500;
+        let frags = ok.fragment(68);
+        for f in frags.iter().rev() {
+            e.on_inbound(peer, f.encode());
+        }
+        assert_eq!(delivered(&mut rx), frags.len(), "reordered datagram lost");
+
+        // held fragments of a refused datagram are never released
+        let mut bad = syn(22);
+        bad.id = 501;
+        for f in bad.fragment(68).iter().rev() {
+            e.on_inbound(peer, f.encode());
+        }
+        assert_eq!(delivered(&mut rx), 0);
+        assert!(e.frag_wait.is_empty() && e.frag_wait_bytes == 0);
     }
 
     #[tokio::test]

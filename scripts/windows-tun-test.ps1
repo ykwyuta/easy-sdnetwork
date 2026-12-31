@@ -31,7 +31,7 @@ function Fail($msg) { Write-Host "FAIL: $msg"; Show-Logs; throw $msg }
 try {
     Start-Bg $Esdn "control --listen 127.0.0.1:7443 --state ctl.json" "control" | Out-Null
     Start-Sleep 1
-    $ak = & $Esdn admin --admin 127.0.0.1:7444 authkey --reusable
+    $ak = & $Esdn admin --admin 127.0.0.1:7444 --state ctl.json authkey --reusable
     $join = ($ak | Select-String "esdn up").Line.Trim().Substring("esdn up ".Length)
     Write-Host "join: $join"
 
@@ -50,8 +50,8 @@ try {
     Write-Host "esdn0 address: $ip"
     Get-NetIPInterface -InterfaceAlias esdn0 -AddressFamily IPv4 | Format-Table InterfaceAlias, NlMtu, ConnectionState
 
-    & $Esdn status
-    $st = & $Esdn status --json | ConvertFrom-Json
+    & $Esdn status --state win.json
+    $st = & $Esdn status --state win.json --json | ConvertFrom-Json
     $web = ($st.peers | Where-Object { $_.name -eq "web" }).ip
     if (-not $web) { Fail "peer web not in the network map" }
     $web6 = ($st.peers | Where-Object { $_.name -eq "web" }).ip6
@@ -66,7 +66,7 @@ try {
     if (-not $ok) { Fail "ping over the overlay failed" }
 
     Write-Host "== esdn ping"
-    & $Esdn ping web -c 3
+    & $Esdn ping --state win.json web -c 3
 
     Write-Host "== MagicDNS through the Windows resolver (NRPT)"
     Get-DnsClientNrptRule | Format-Table Namespace, NameServers, Comment
@@ -85,7 +85,20 @@ try {
     $code6 = curl.exe -6 -g -sS -o NUL -w "%{http_code}" --max-time 20 "http://[$web6]/"
     if ($code6 -ne "200") { Fail "IPv6 HTTP over the overlay failed ($code6)" }
 
-    & $Esdn status
+    Write-Host "== key and token files are owner-only"
+    foreach ($f in "win.json", "win.api-token", "ctl.json", "ctl.api-token") {
+        $acl = (icacls.exe $f) -join "`n"
+        Write-Host $acl
+        if ($acl -match "\(I\)" -or $acl -match "Everyone" -or $acl -match "BUILTIN\\Users" -or $acl -match "Authenticated Users") {
+            Fail "$f is readable beyond its owner"
+        }
+    }
+    Write-Host "== the local API refuses a wrong token"
+    Set-Content -NoNewline -Path wrong.api-token -Value ("0" * 64)
+    & $Esdn status --state wrong.json 2>$null
+    if ($LASTEXITCODE -eq 0) { Fail "local API accepted a wrong token" }
+
+    & $Esdn status --state win.json
     Write-Host "OK: Windows TUN (Wintun) works"
 }
 finally {

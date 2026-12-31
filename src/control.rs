@@ -21,7 +21,7 @@ use anyhow::{Context, Result, bail};
 use netsim_core::Ipv4Cidr;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -29,7 +29,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::mpsc;
-use tracing::{debug, info, warn};
+use tracing::{debug, info, trace, warn};
 
 #[derive(Clone, Debug)]
 pub struct ControlConfig {
@@ -43,6 +43,8 @@ pub struct ControlConfig {
     pub prefix: Ipv4Cidr,
     /// Lifetime of node identities. Zero keeps new keys valid indefinitely.
     pub node_key_hours: u64,
+    /// Secret every admin API client must present first (see `apiauth`).
+    pub admin_token: String,
 }
 
 impl ControlConfig {
@@ -55,6 +57,7 @@ impl ControlConfig {
             domain: "esdn".into(),
             prefix: Ipv4Cidr::new(Ipv4Addr::new(100, 64, 0, 0), 10),
             node_key_hours: 90 * 24,
+            admin_token: crate::apiauth::new_token(),
         }
     }
 }
@@ -145,12 +148,17 @@ struct Inner {
     conns: HashMap<Key, Conn>,
     next_conn: u64,
     dirty: bool,
+    /// Node pairs that may use the relay (see `netmaps_and_links`).
+    links: Links,
 }
 
 pub struct ControlServer {
     cfg: ControlConfig,
     inner: Mutex<Inner>,
 }
+
+/// Node pairs (both orders) that may reach each other through the relay.
+type Links = HashSet<(Key, Key)>;
 
 /// Control messages (network maps) waiting for one node's connection.
 const CTL_QUEUE: usize = 16;
@@ -211,12 +219,6 @@ fn random_token(prefix: &str) -> String {
     let b: [u8; 24] = rand::random();
     let hex: String = b.iter().map(|x| format!("{x:02x}")).collect();
     format!("{prefix}{hex}")
-}
-
-/// Compare secrets without an early exit on the first differing byte.
-fn secret_eq(a: &str, b: &str) -> bool {
-    let (a, b) = (a.as_bytes(), b.as_bytes());
-    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
 /// Turn a hostname into a DNS label.
@@ -282,8 +284,13 @@ impl ControlServer {
                 conns: HashMap::new(),
                 next_conn: 1,
                 dirty: false,
+                links: HashSet::new(),
             }),
         }))
+    }
+
+    pub(crate) fn admin_token(&self) -> String {
+        self.cfg.admin_token.clone()
     }
 
     pub fn public_key(&self) -> Key {
@@ -501,7 +508,13 @@ impl ControlServer {
                 match proto::parse_frame::<ClientMsg>(&b)? {
                     Frame::Relay(dst, data) => {
                         let g = self.inner.lock().unwrap();
-                        if let Some(c) = g.conns.get(&dst) {
+                        if !g.links.contains(&(node_key, dst)) {
+                            trace!(
+                                "リレー拒否 (ポリシー上の関係なし): {} → {}",
+                                node_key.short(),
+                                dst.short()
+                            );
+                        } else if let Some(c) = g.conns.get(&dst) {
                             // like UDP: drop when the receiver is slow
                             let _ = c.relay.try_send(proto::relay_frame(&node_key, &data));
                         }
@@ -578,7 +591,11 @@ impl ControlServer {
         let Some(ak) = auth_key else {
             bail!("未登録のノードです。--auth-key を指定してください")
         };
-        let Some(rec) = g.st.auth_keys.iter().find(|k| secret_eq(&k.key, &ak)) else {
+        let Some(rec) =
+            g.st.auth_keys
+                .iter()
+                .find(|k| crate::apiauth::secret_eq(&k.key, &ak))
+        else {
             bail!("認証キーが無効です")
         };
         if rec.expires <= now {
@@ -685,7 +702,12 @@ impl ControlServer {
         routes
     }
 
-    fn netmaps(&self, g: &Inner) -> Vec<(Key, NetMap)> {
+    /// Every connected node's map, and which pairs of nodes the policy lets
+    /// talk in at least one direction ("linked"). A node's map lists only
+    /// the peers it is linked with, and the relay forwards only between
+    /// linked nodes: a node the policy cuts off cannot even reach another
+    /// node's handshake or use it as a bandwidth sink.
+    fn netmaps_and_links(&self, g: &Inner) -> (Vec<(Key, NetMap)>, Links) {
         let routes = Self::published_routes(g);
         let facts: Vec<NodeFacts> =
             g.st.nodes
@@ -729,9 +751,48 @@ impl ControlServer {
                     key_expires: n.key_expires,
                 })
                 .collect();
+        let now = now_secs();
+        let filters: Vec<_> =
+            g.st.nodes
+                .iter()
+                .enumerate()
+                .map(|(i, n)| {
+                    if n.expired(now) {
+                        (Vec::new(), Vec::new())
+                    } else {
+                        (
+                            g.policy.compile_for(&facts[i], &facts),
+                            g.policy.compile_for6(&facts[i], &facts, n.exit()),
+                        )
+                    }
+                })
+                .collect();
+        // may node j send anything at all to node i?
+        let may_send = |j: usize, i: usize| {
+            let (v4, v6) = &filters[i];
+            let src = &g.st.nodes[j];
+            v4.iter().any(|r| {
+                r.action == netsim_core::acl::AclAction::Permit
+                    && (r.src.contains(src.ip) || routes[j].iter().any(|c| overlaps(c, &r.src)))
+            }) || (src.ipv6
+                && v6
+                    .iter()
+                    .any(|r| r.src().contains(ipv6::node_address(src.ip))))
+        };
+        let n = g.st.nodes.len();
+        let mut links = HashSet::new();
+        for i in 0..n {
+            for j in 0..i {
+                if may_send(i, j) || may_send(j, i) {
+                    let (a, b) = (g.st.nodes[i].key, g.st.nodes[j].key);
+                    links.insert((a, b));
+                    links.insert((b, a));
+                }
+            }
+        }
         let mut out = Vec::new();
         for (i, n) in g.st.nodes.iter().enumerate() {
-            if n.expired(now_secs()) || !g.conns.contains_key(&n.key) {
+            if n.expired(now) || !g.conns.contains_key(&n.key) {
                 continue;
             }
             let mut me = infos[i].clone();
@@ -739,7 +800,7 @@ impl ControlServer {
             let peers = infos
                 .iter()
                 .enumerate()
-                .filter(|(j, p)| *j != i && !p.expired(now_secs()))
+                .filter(|(j, p)| *j != i && !p.expired(now) && links.contains(&(n.key, p.key)))
                 .map(|(_, p)| {
                     let mut p = p.clone();
                     // last_seen of online peers would change every push
@@ -756,8 +817,8 @@ impl ControlServer {
                     peers,
                     domain: self.cfg.domain.clone(),
                     prefix: self.cfg.prefix,
-                    packet_filter: g.policy.compile_for(&facts[i], &facts),
-                    packet_filter6: g.policy.compile_for6(&facts[i], &facts, n.exit()),
+                    packet_filter: filters[i].0.clone(),
+                    packet_filter6: filters[i].1.clone(),
                     pending_routes: n
                         .advertised_routes
                         .iter()
@@ -767,13 +828,14 @@ impl ControlServer {
                 },
             ));
         }
-        out
+        (out, links)
     }
 
     /// Push changed network maps to every connected node.
     pub fn broadcast(&self) {
         let mut g = self.inner.lock().unwrap();
-        let maps = self.netmaps(&g);
+        let (maps, links) = self.netmaps_and_links(&g);
+        g.links = links;
         let mut stuck = Vec::new();
         for (k, m) in maps {
             if let Some(c) = g.conns.get_mut(&k)
@@ -964,22 +1026,30 @@ impl ControlServer {
     }
 
     async fn admin_conn(self: Arc<Self>, s: TcpStream) -> Result<()> {
+        use crate::apiauth;
         let port = s.local_addr()?.port();
         let (r, mut w) = s.into_split();
-        let mut lines = BufReader::new(r).lines();
-        while let Some(line) = lines.next_line().await? {
-            if line.starts_with("GET ") || line.starts_with("POST ") {
-                return crate::web::serve_admin(self.clone(), port, line, lines, w).await;
-            }
+        let mut r = BufReader::new(r);
+        let Some(first) = apiauth::read_line(&mut r).await? else {
+            return Ok(());
+        };
+        if first.starts_with("GET ") || first.starts_with("POST ") {
+            return crate::web::serve_admin(self.clone(), port, first, r, w).await;
+        }
+        // JSON lines: the token first, then requests
+        let hello = format!("{first}\n");
+        if let Err(e) = apiauth::check_hello(&mut hello.as_bytes(), &self.cfg.admin_token).await {
+            let resp = json!({"ok": false, "error": format!("{e:#}")});
+            w.write_all(format!("{resp}\n").as_bytes()).await?;
+            return Ok(());
+        }
+        while let Some(line) = apiauth::read_line(&mut r).await? {
             let resp = match serde_json::from_str::<AdminReq>(&line) {
                 Ok(req) => match self.admin(req) {
                     Ok(v) => json!({"ok": true, "result": v}),
                     Err(e) => json!({"ok": false, "error": format!("{e:#}")}),
                 },
                 Err(e) => {
-                    // Not our protocol (e.g. a browser speaking HTTP with a
-                    // method we do not serve): answer once and hang up, so
-                    // nothing later on the connection is taken as a command.
                     let resp = json!({"ok": false, "error": format!("不正な要求: {e}")});
                     w.write_all(format!("{resp}\n").as_bytes()).await?;
                     return Ok(());
@@ -996,6 +1066,10 @@ fn save_state(path: &PathBuf, st: &PersistState) -> Result<()> {
     crate::keys::write_private(&tmp, &serde_json::to_vec_pretty(st)?)?;
     std::fs::rename(&tmp, path)?;
     Ok(())
+}
+
+fn overlaps(a: &Ipv4Cidr, b: &Ipv4Cidr) -> bool {
+    a.contains(b.addr) || b.contains(a.addr)
 }
 
 fn alloc_ip(prefix: &Ipv4Cidr, nodes: &[NodeRec]) -> Option<Ipv4Addr> {
@@ -1036,13 +1110,17 @@ async fn stun_loop(udp: UdpSocket) {
 }
 
 /// Send one admin request to a running server.
-pub async fn admin_request(addr: SocketAddr, req: &AdminReq) -> Result<Value> {
+pub async fn admin_request(addr: SocketAddr, token: &str, req: &AdminReq) -> Result<Value> {
     let s = TcpStream::connect(addr).await.with_context(|| {
         format!("管理 API {addr} に接続できません (esdn control は起動していますか?)")
     })?;
     let (r, mut w) = s.into_split();
-    w.write_all(format!("{}\n", serde_json::to_string(req)?).as_bytes())
-        .await?;
+    let msg = format!(
+        "{}{}\n",
+        crate::apiauth::hello(token),
+        serde_json::to_string(req)?
+    );
+    w.write_all(msg.as_bytes()).await?;
     let mut lines = BufReader::new(r).lines();
     let line = lines.next_line().await?.context("応答がありません")?;
     let v: Value = serde_json::from_str(&line)?;
@@ -1192,13 +1270,17 @@ mod tests {
         server.login(&mallory, login(key(None), "alice")).unwrap();
         let rules_for = |server: &ControlServer| {
             let g = server.inner.lock().unwrap();
-            let maps = server.netmaps(&g);
+            let (maps, links) = server.netmaps_and_links(&g);
             let routes = ControlServer::published_routes(&g);
             let map = &maps.iter().find(|(k, _)| *k == target).unwrap().1;
-            (map.packet_filter.len(), routes)
+            (map.packet_filter.len(), routes, links)
         };
-        let (rules, routes) = rules_for(&server);
+        let (rules, routes, links) = rules_for(&server);
         assert_eq!(rules, 0, "self-named node matched a name selector");
+        assert!(
+            !links.contains(&(mallory, target)),
+            "an unrelated node may use the relay towards target"
+        );
         assert!(
             routes.iter().all(|r| r.is_empty()),
             "route auto-approved by name"
@@ -1215,8 +1297,9 @@ mod tests {
         server
             .login(&alice, login(named.clone(), "whatever"))
             .unwrap();
-        let (rules, routes) = rules_for(&server);
+        let (rules, routes, links) = rules_for(&server);
         assert_eq!(rules, 1);
+        assert!(links.contains(&(alice, target)) && links.contains(&(target, alice)));
         assert_eq!(routes.iter().filter(|r| !r.is_empty()).count(), 1);
         // and it is single-use
         assert!(

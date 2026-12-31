@@ -35,6 +35,21 @@ pub(crate) fn exit_destination(ip: IpAddr, prefix: netsim_core::Ipv4Cidr) -> boo
     }
 }
 
+/// Private and local-network addresses (RFC 1918, shared address space,
+/// benchmarking, IPv6 ULA): reachable through an exit node only when its
+/// operator allows LAN access.
+pub(crate) fn lan_address(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, ..] = v4.octets();
+            v4.is_private()
+                || (a == 100 && (64..128).contains(&b))
+                || (a == 198 && (b == 18 || b == 19))
+        }
+        IpAddr::V6(v6) => (v6.segments()[0] & 0xfe00) == 0xfc00,
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
 pub struct Cidr6 {
     pub addr: Ipv6Addr,

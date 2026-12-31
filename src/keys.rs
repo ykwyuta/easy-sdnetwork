@@ -124,28 +124,36 @@ pub fn write_private(path: &std::path::Path, data: &[u8]) -> Result<()> {
         f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
     }
     #[cfg(windows)]
-    restrict_to_owner(path);
+    restrict_to_owner(path)?;
     f.write_all(data)?;
     f.sync_all()?;
     Ok(())
 }
 
 #[cfg(windows)]
-fn restrict_to_owner(path: &std::path::Path) {
+fn restrict_to_owner(path: &std::path::Path) -> Result<()> {
     let user = match (std::env::var("USERDOMAIN"), std::env::var("USERNAME")) {
         (Ok(d), Ok(u)) => format!("{d}\\{u}:F"),
         (_, Ok(u)) => format!("{u}:F"),
-        _ => return,
+        _ => bail!(
+            "USERNAME が分からないため {} のアクセス権を制限できません",
+            path.display()
+        ),
     };
-    let ok = std::process::Command::new("icacls")
+    let out = std::process::Command::new("icacls")
         .arg(path)
         .args(["/inheritance:r", "/grant:r", &user])
         .args(["/grant:r", "*S-1-5-18:F", "/grant:r", "*S-1-5-32-544:F"])
         .output()
-        .is_ok_and(|o| o.status.success());
-    if !ok {
-        tracing::warn!("{} のアクセス権を制限できませんでした", path.display());
+        .context("icacls を実行できません")?;
+    if !out.status.success() {
+        bail!(
+            "{} のアクセス権を制限できません: {}",
+            path.display(),
+            String::from_utf8_lossy(&out.stdout).trim()
+        );
     }
+    Ok(())
 }
 
 #[cfg(test)]

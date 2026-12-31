@@ -308,6 +308,9 @@ async fn exit_node_relays_only_when_selected_and_approved() {
     let ak = auth_key(&srv, &[]);
     let mut server_cfg = agent_cfg(addr, key, "gateway", &ak);
     server_cfg.advertise_exit = true;
+    // the stand-in "internet" host below is this machine's own (usually
+    // private) address
+    server_cfg.exit_allow_lan = true;
     let server = agent::start(server_cfg).await.unwrap();
     // Find a non-loopback address without transmitting traffic.
     let probe = UdpSocket::bind("0.0.0.0:0").await.unwrap();
@@ -411,8 +414,10 @@ async fn private_endpoint_requires_approval_and_relays_only_the_configured_port(
     let client = agent::start(agent_cfg(addr, key, "client", &named_key(&srv, "client")))
         .await
         .unwrap();
-    wait_peers(&provider, 1).await;
-    wait_peers(&client, 1).await;
+    // until the route is approved the policy links nobody: no peers yet
+    wait_peers(&provider, 0).await;
+    wait_peers(&client, 0).await;
+    assert!(client.status().await.unwrap().peers.is_empty());
     assert!(
         provider
             .status()
@@ -465,15 +470,18 @@ async fn private_endpoint_requires_approval_and_relays_only_the_configured_port(
     let guest = agent::start(agent_cfg(addr, key, "guest", &ak))
         .await
         .unwrap();
-    wait_peers(&guest, 2).await;
-    // The ACL drops the SYN without opening a backend connection.
+    wait_peers(&guest, 0).await;
+    // The policy gives the guest no peers, so the relay and the provider's
+    // handshake are out of its reach as well.
+    assert!(guest.status().await.unwrap().peers.is_empty());
+    let r = tokio::time::timeout(
+        Duration::from_secs(2),
+        socks_connect(guest.socks5.unwrap(), ip, 18080),
+    )
+    .await;
     assert!(
-        tokio::time::timeout(
-            Duration::from_secs(2),
-            socks_connect(guest.socks5.unwrap(), ip, 18080)
-        )
-        .await
-        .is_err()
+        !matches!(r, Ok(Ok(_))),
+        "guest reached the private endpoint"
     );
 
     approve(vec![covering_route]);
@@ -673,9 +681,21 @@ async fn acl_policy_is_enforced() {
     let o = agent::start(agent_cfg(addr, key, "other", &ak_other))
         .await
         .unwrap();
-    for x in [&s, &c, &o] {
-        wait_peers(x, 2).await;
+    for x in [&s, &c] {
+        wait_peers(x, 1).await;
     }
+    // "other" has no rule with anyone: it is not even told about them
+    wait_peers(&o, 0).await;
+    assert!(o.status().await.unwrap().peers.is_empty());
+    assert!(
+        s.status()
+            .await
+            .unwrap()
+            .peers
+            .iter()
+            .all(|p| p.name != "other"),
+        "srv was told about a node it has no rule with"
+    );
 
     // allowed
     echo_roundtrip(c.socks5.unwrap(), "srv", 7, 10_000).await;
@@ -707,4 +727,51 @@ async fn acl_policy_is_enforced() {
     bad.socks5 = None;
     bad.dns = None;
     assert!(agent::start(bad).await.is_err());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reader_that_stops_pauses_the_sender() {
+    let (srv, addr, key) = start_control(None).await;
+    let ak = auth_key(&srv, &[]);
+    // a source that writes as fast as it can and counts what it got rid of
+    let written = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let source = l.local_addr().unwrap();
+    let w2 = written.clone();
+    tokio::spawn(async move {
+        let (mut s, _) = l.accept().await.unwrap();
+        let chunk = vec![b'x'; 64 * 1024];
+        while s.write_all(&chunk).await.is_ok() {
+            w2.fetch_add(chunk.len(), std::sync::atomic::Ordering::Relaxed);
+        }
+    });
+    let mut cs = agent_cfg(addr, key, "source", &ak);
+    cs.serve = vec![(19, source.to_string())];
+    let s = agent::start(cs).await.unwrap();
+    let c = agent::start(agent_cfg(addr, key, "sink", &ak))
+        .await
+        .unwrap();
+    wait_peers(&c, 1).await;
+    wait_peers(&s, 1).await;
+    // connect and never read: the source must stall once the socket
+    // buffers and TCP windows on the way are full
+    let conn = socks_connect(c.socks5.unwrap(), "source", 19)
+        .await
+        .unwrap();
+    let t0 = Instant::now();
+    let mut last = usize::MAX;
+    loop {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let now = written.load(std::sync::atomic::Ordering::Relaxed);
+        if now == last {
+            break;
+        }
+        assert!(
+            t0.elapsed() < Duration::from_secs(20),
+            "the source kept sending: {now} bytes"
+        );
+        last = now;
+    }
+    assert!(last > 0 && last < 64 << 20, "{last} bytes buffered");
+    drop(conn);
 }
